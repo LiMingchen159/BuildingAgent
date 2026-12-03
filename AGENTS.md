@@ -101,6 +101,16 @@ For Issue #285:
 - Run the focused Web test, Web typecheck, Web build, and independent review before commit or PR.
 - Do not merge or deploy without separate explicit authorization.
 
+The following owner-approved authentication exception is active only on its exact issue branch:
+
+- Issue #289, branch `m002-s11-rotate-expired-login-tokens`: rotate an expired API token after successful credential validation, remove stale token metadata and sessions for the same user, preserve the selected-project session, continue reusing valid tokens, and add directly corresponding token and API regression coverage. Authorized paths: `AGENTS.md`, `apps/api/src/authTokens.ts`, `apps/api/src/authTokens.test.ts`, `apps/api/src/server.ts`, `apps/api/src/auth.test.ts`.
+
+For Issue #289:
+- Do not change credential matching, authorization policy, persisted project data, production configuration, reverse proxy, or Web behavior.
+- Seed tokens without expiry metadata remain non-expiring, and active API tokens remain reusable.
+- Run focused authentication tests, API typecheck, API build, and independent review before commit or PR.
+- Do not merge or deploy without separate explicit authorization.
+
 The labels script should only create core labels:
 M001, M002, M003
 slice-1 to slice-10
