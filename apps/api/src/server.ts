@@ -3697,10 +3697,12 @@ export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
     const factClassText = fact.brickClass.replace(/[-_]/gu, " ").toLowerCase();
     const factNameText = fact.pointName.replace(/[-_]/gu, " ").toLowerCase();
     const pointText = `${point.slot} ${point.label} ${point.semantic}`.replace(/[-_]/gu, " ").toLowerCase();
+    const currentChwValveStatus = point.slot === "chw_valve_status"
+      && /\bvalve status\b/u.test(factClassText);
     const reviewedValveStatus = useElementCh20ReviewedRoles
       && point.slot === "chw_valve_command"
       && /\bvalve status\b/u.test(factClassText);
-    const actualKind = reviewedValveStatus
+    const actualKind = currentChwValveStatus || reviewedValveStatus
       ? "status"
       : inferFddCandidateQuantityKind({ semantic_class: fact.brickClass, ...(fact.unit ? { unit: fact.unit } : {}) }, fact.pointName);
     if (point.quantityKind !== "unknown" && actualKind !== point.quantityKind) return false;
@@ -3728,9 +3730,13 @@ export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
       const isChilledWaterValve = /\bchilled water\b|\bchw\b|chwvlv/u.test(factText);
       if (!isChilledWaterValve || !/\bvalve\b/u.test(factText) || !/\bstatus\b|\bcommand\b/u.test(factText)) return false;
     }
+    if (point.slot === "chw_valve_status") {
+      const isChilledWaterValve = /\bchilled water\b|\bchw\b|chwvlv/u.test(factText);
+      if (!isChilledWaterValve || !/\bvalve\b/u.test(factText) || !/\bstatus\b/u.test(factText)) return false;
+    }
     if (point.slot === "chiller_status") {
       if (/\bcommand\b|\balarm\b|\btrip\b|\bfault\b|\bmode status\b/u.test(factText)
-        || (useElementCh20ReviewedRoles && /\bvalve\b/u.test(factText))) return false;
+        || /\bvalve\b/u.test(factText)) return false;
       const hasOperatingStatus = /\brun status\b|\brunning status\b|\boperating status\b|\bon off status\b/u.test(factText);
       if (!hasOperatingStatus && (useElementCh20ReviewedRoles || !/\bstatus\b/u.test(factText))) return false;
     }
@@ -3771,9 +3777,11 @@ export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
       const exactItem = fddUniqueExactCatalogItem(items, fact.pointName);
       if (!exactItem || !fddCatalogItemHasExpectedOwnership(exactItem, fact.entityKey, input.context)) return;
       verified = true;
-      const reviewedValveStatus = useElementCh20ReviewedRoles
-        && input.point.slot === "chw_valve_command"
-        && /\bvalve status\b/u.test(fact.brickClass.replace(/[-_]/gu, " ").toLowerCase());
+      const valveStatusFact = /\bvalve status\b/u.test(fact.brickClass.replace(/[-_]/gu, " ").toLowerCase());
+      const reviewedValveStatus = valveStatusFact && (
+        input.point.slot === "chw_valve_status"
+        || (useElementCh20ReviewedRoles && input.point.slot === "chw_valve_command")
+      );
       const semanticItem = {
         ...exactItem,
         name: fact.pointName,
@@ -4016,6 +4024,12 @@ export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
   }
 
   function fddSupplementalRequiredPoints(algorithm: FddAlgorithm, skillContext: BuildingGptFddSkillContext): FddAlgorithm["requiredPoints"] {
+    // CH-03 v1.3.0 defines an actual status ON-to-OFF edge. Do not inherit the
+    // legacy runtime's extra power dependency or silently turn that edge into
+    // a power-drop rule.
+    if (algorithm.algorithmKey === "chiller_ch_03_abnormal_shutdown" && algorithm.version === "v1.3.0") {
+      return [];
+    }
     const runtimeRequiresGroundedPower = algorithm.algorithmKey === "chiller_ch_03_abnormal_shutdown";
     if (!runtimeRequiresGroundedPower
       && (!fddAlgorithmUsesRunningGate(algorithm) || !fddGroundingRequiresRunningPowerEvidence(skillContext.groundingRules))) {

@@ -3,9 +3,13 @@ import type { FddAlgorithm, FddDeployabilityCheck, FddEntityDeployability } from
 export const ELEMENT_FDD_PROJECT_ID = "project_element";
 export const ELEMENT_REVIEWED_FDD_DEPLOYABILITY_POLICY_VERSION = "v6-element-reviewed-deployability";
 
-// Source: the owner-reviewed "actual deployment" column for Element CH-01
-// through CH-51. CH-05's former "further calculation required" disposition is
-// intentionally treated as unused/non-deployable.
+// Source: the owner-reviewed "actual deployment" column for the legacy v13
+// Element CH-01 through CH-51 definitions. CH-05's former "further calculation
+// required" disposition is intentionally treated as unused/non-deployable.
+//
+// The v1.3.0 source changes several rule definitions and renumbers CH-35 onward,
+// so this approval must never be inherited by the new library merely because a
+// rule has the same numeric prefix.
 export const ELEMENT_REVIEWED_NON_DEPLOYABLE_ALGORITHM_KEYS = [
   "chiller_ch_05_prolonged_low_load",
   "chiller_ch_06_loading_response_fault",
@@ -28,16 +32,23 @@ export type ElementReviewedDeployabilityDisposition = "reviewed_not_used" | "unc
 const reviewedNonDeployableKeys = new Set<string>(ELEMENT_REVIEWED_NON_DEPLOYABLE_ALGORITHM_KEYS);
 const reviewedElementChillerKey = /^chiller_ch_(?:0[1-9]|[1-4][0-9]|5[01])_/u;
 
-export function isElementReviewedFddAlgorithm(
+function isElementPolicyTrackedAlgorithm(
   projectId: string,
   algorithm: Pick<FddAlgorithm, "algorithmKey">
 ): boolean {
   return projectId === ELEMENT_FDD_PROJECT_ID && reviewedElementChillerKey.test(algorithm.algorithmKey);
 }
 
+export function isElementReviewedFddAlgorithm(
+  projectId: string,
+  algorithm: Pick<FddAlgorithm, "algorithmKey" | "version">
+): boolean {
+  return isElementPolicyTrackedAlgorithm(projectId, algorithm) && algorithm.version === "v13";
+}
+
 export function expectedFddDeployabilityPolicyVersion(
   projectId: string,
-  algorithm: Pick<FddAlgorithm, "algorithmKey">,
+  algorithm: Pick<FddAlgorithm, "algorithmKey" | "version">,
   defaultPolicyVersion: string
 ): string {
   return isElementReviewedFddAlgorithm(projectId, algorithm)
@@ -56,7 +67,7 @@ function blockUncertainEntity(entity: FddEntityDeployability): FddEntityDeployab
 
 export function applyElementReviewedDeployabilityPolicy(input: {
   projectId: string;
-  algorithm: Pick<FddAlgorithm, "algorithmKey">;
+  algorithm: Pick<FddAlgorithm, "algorithmKey" | "version">;
   check: FddDeployabilityCheck;
 }): {
   check: FddDeployabilityCheck;

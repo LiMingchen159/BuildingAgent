@@ -2820,8 +2820,8 @@ function metricMetadataString(asset: DerivedMetricAsset, key: string): string | 
   return typeof value === "string" ? value : undefined;
 }
 
-const CHILLER_DOC_RULE_KEY_PATTERN = /^chiller_ch_(0[1-9]|[1-4]\d|5[01])_/u;
-const IMPORTED_EQUIPMENT_RULE_KEY_PATTERN = /^(?:ahu|fcu|pump|cooling_tower|vav)_fdd_(?:0[1-9]|[1-3]\d|4[0-4])$/u;
+const CHILLER_DOC_RULE_KEY_PATTERN = /^chiller_ch_(?:0[1-9]|[1-4]\d|5[0-8])_/u;
+const IMPORTED_EQUIPMENT_RULE_KEY_PATTERN = /^(?:ahu_fdd_(?:0[1-9]|[1-5]\d|6[0-4])|fcu_fdd_(?:0[1-9]|1\d|20)|pump_fdd_(?:0[1-9]|1[0-8])|cooling_tower_fdd_(?:0[1-9]|1[0-2])|vav_fdd_(?:0[1-9]|1[0-7]))$/u;
 
 function isCuratedFddAlgorithm(algorithm: FddAlgorithm): boolean {
   return (algorithm.equipmentType === "chiller" && CHILLER_DOC_RULE_KEY_PATTERN.test(algorithm.algorithmKey))
@@ -2920,9 +2920,11 @@ const ELEMENT_REVIEWED_CHILLER_KEY = /^chiller_ch_(?:0[1-9]|[1-4][0-9]|5[01])_/u
 
 function expectedFddCheckPolicyVersion(
   projectId: string,
-  algorithm: Pick<FddAlgorithm, "algorithmKey">
+  algorithm: Pick<FddAlgorithm, "algorithmKey" | "version">
 ): string {
-  return projectId === ELEMENT_FDD_PROJECT_ID && ELEMENT_REVIEWED_CHILLER_KEY.test(algorithm.algorithmKey)
+  return projectId === ELEMENT_FDD_PROJECT_ID
+    && algorithm.version === "v13"
+    && ELEMENT_REVIEWED_CHILLER_KEY.test(algorithm.algorithmKey)
     ? ELEMENT_REVIEWED_FDD_POLICY_VERSION
     : FDD_EQUIPMENT_FIRST_POLICY_VERSION;
 }
@@ -5759,8 +5761,8 @@ export default function App() {
   const [pathnameProjectId, setPathnameProjectId] = useState<string | null>(() => parseWorkspacePath(window.location.pathname)?.projectId ?? null);
   const [locationSearch, setLocationSearch] = useState(() => window.location.search);
   const fddLibraryHasFullCuratedImport = [
-    "chiller_ch_51_heat_balance_sensor_consistency",
-    "ahu_fdd_44",
+    "chiller_ch_58_heat_balance_sensor_consistency",
+    "ahu_fdd_64",
     "vav_fdd_17",
     "fcu_fdd_20",
     "pump_fdd_18",

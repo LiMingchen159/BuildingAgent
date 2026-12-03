@@ -67,7 +67,7 @@ const REQUIRES_REVIEW_IDS = new Set([
   "PMP-06", "PMP-07", "PMP-11", "PMP-15", "PMP-16", "PMP-17", "PMP-18",
   "FCU-01", "FCU-12",
   "CT-02", "CT-03", "CT-04",
-  "AHU-03", "AHU-05", "AHU-06", "AHU-07", "AHU-17", "AHU-19", "AHU-20", "AHU-32"
+  "AHU-03", "AHU-05", "AHU-07", "AHU-09", "AHU-11", "AHU-25", "AHU-41"
 ]);
 
 const REQUIRES_CONFIGURATION_IDS = new Set([
@@ -75,7 +75,10 @@ const REQUIRES_CONFIGURATION_IDS = new Set([
   "PMP-04", "PMP-05", "PMP-08", "PMP-09", "PMP-10",
   "FCU-03", "FCU-06", "FCU-07", "FCU-17", "FCU-18", "FCU-19", "FCU-20",
   "CT-07", "CT-08", "CT-09", "CT-10", "CT-11", "CT-12",
-  "AHU-08", "AHU-09", "AHU-33", "AHU-34", "AHU-35", "AHU-36", "AHU-37", "AHU-38", "AHU-39", "AHU-40", "AHU-41", "AHU-42", "AHU-43", "AHU-44"
+  "AHU-08", "AHU-10", "AHU-12", "AHU-13", "AHU-14", "AHU-15", "AHU-16", "AHU-17", "AHU-18", "AHU-19",
+  "AHU-28", "AHU-29", "AHU-30", "AHU-31", "AHU-36", "AHU-37", "AHU-42", "AHU-43", "AHU-45", "AHU-46",
+  "AHU-48", "AHU-49", "AHU-51", "AHU-52", "AHU-53", "AHU-54", "AHU-55", "AHU-56", "AHU-57", "AHU-58",
+  "AHU-59", "AHU-60", "AHU-61", "AHU-62", "AHU-63", "AHU-64"
 ]);
 
 const REVIEW_NOTES: Partial<Record<string, string>> = {
@@ -95,19 +98,20 @@ const REVIEW_NOTES: Partial<Record<string, string>> = {
   "CT-04": "The leaving-tower temperature name and the source Brick class describe different condenser-water directions.",
   "AHU-03": "The source mixes AND and OR without parentheses, so the intended unexpected-operation precedence must be confirmed.",
   "AHU-05": "The source mixes AND and OR without parentheses, so the intended unexpected-fan-operation precedence must be confirmed.",
-  "AHU-06": "The predicate requires the fan to be enabled, but the source required-point list does not include a fan enable or status point.",
-  "AHU-07": "The predicate requires the fan to be enabled, but the source required-point list does not include a fan enable or status point.",
-  "AHU-17": "The source alternates between cooling-valve command and feedback without defining one-of input semantics consistently.",
-  "AHU-19": "The source alternates between heating-valve command and feedback without defining one-of input semantics consistently.",
-  "AHU-20": "The source combines two command-or-feedback groups; confirm grouping and precedence before implementation.",
-  "AHU-32": "The outdoor-air-fraction expression is damaged in the source and needs a near-zero denominator guard."
+  "AHU-07": "The source mixes AND and OR without parentheses, so the intended unexpected-return-fan-operation precedence must be confirmed.",
+  "AHU-09": "The predicate requires the supply fan to be enabled, but the source required-point list does not include a fan enable or status point.",
+  "AHU-11": "The predicate requires the return fan to be enabled, but the source required-point list does not include a fan enable or status point.",
+  "AHU-25": "The source name and predicate describe low chilled-water supply temperature, but the English conclusion says the temperature is high; confirm the intended diagnosis.",
+  "AHU-41": "The outdoor-air-fraction expression divides by T_oa - T_ra and needs a near-zero denominator guard."
 };
 
 const PROVENANCE_NOTES: Partial<Record<string, string>> = {
-  "AHU-41": "The source required point uses humidity symbol ∅sa, while the Brick mapping labels that same input Tsa; the Brick class identifies it as supply-air humidity.",
-  "AHU-42": "The source required point uses humidity symbol ∅ma, while the Brick mapping labels that same input Tma; the Brick class identifies it as mixed-air humidity.",
-  "AHU-43": "The source required point uses humidity symbol ∅ra, while the Brick mapping labels that same input Tra; the Brick class identifies it as return-air humidity.",
-  "AHU-44": "The source required point uses humidity symbol ∅oa, while the Brick mapping labels that same input Toa; the Brick class identifies it as outside-air humidity."
+  "AHU-12": "The source requires Fan_speed_fb, while its Brick mapping labels the same Speed_Sensor input Fan_freq_fb.",
+  "AHU-13": "The source requires Fan_speed_fb, while its Brick mapping labels the same Speed_Sensor input Fan_freq_fb.",
+  "AHU-14": "The source requires R_Fan_speed_fb, while its Brick mapping labels the same Return_Fan_Speed_Sensor input R_Fan_freq_fb.",
+  "AHU-15": "The source requires R_Fan_speed_fb, while its Brick mapping labels the same Return_Fan_Speed_Sensor input R_Fan_freq_fb.",
+  "AHU-40": "The source omits whitespace between ε_T and the word 'or'; the imported predicate preserves that source text.",
+  "AHU-46": "The source requires RAD_fb, while its Return_Air_Damper_Position_Sensor Brick mapping labels the input OAD_fb."
 };
 
 const SOURCE_BRICK_SYMBOL_ALIASES: Record<string, string[]> = {
@@ -117,10 +121,9 @@ const SOURCE_BRICK_SYMBOL_ALIASES: Record<string, string[]> = {
   ccvfb: ["CCV_{fb}/HCV_{fb}"],
   hcvfb: ["CCV_{fb}/HCV_{fb}"],
   pumpspeed: ["PUMP_{speed_command}"],
-  humiditysa: ["T_{sa}"],
-  humidityma: ["T_{ma}"],
-  humidityra: ["T_{ra}"],
-  humidityoa: ["T_{oa}"]
+  fanspeedfb: ["Fan_{freq_fb}"],
+  rfanspeedfb: ["R_Fan_{freq_fb}"],
+  radfb: ["OAD_{fb}"]
 };
 
 const SYMBOL_ALIASES: Record<string, string[]> = {
@@ -277,7 +280,7 @@ function importedQuantityKind(symbols: string[]): FddQuantityKind {
   if (/basinh|waterlevel|condh/u.test(text)) return "level";
   if (/power/u.test(text)) return "power";
   if (/current/u.test(text)) return "current";
-  if (/aflow|flow|foa/u.test(text)) return "flow_rate";
+  if (/aflow|flow|foa|steam/u.test(text)) return "flow_rate";
   if (/chwst|chwrt|hwst|hwrt|cttin|cttout|toat|toawb|^t[a-z]/u.test(text)) return "temperature";
   if (/dp|pressure|^pin$|^pout$|^sp$|^spsp$/u.test(text)) return "pressure";
   if (/speed|freq/u.test(text)) return "speed";
@@ -286,9 +289,13 @@ function importedQuantityKind(symbols: string[]): FddQuantityKind {
   return "unknown";
 }
 
-function acceptableUnits(kind: FddQuantityKind): string[] | undefined {
+function acceptableUnits(kind: FddQuantityKind, symbols: string[]): string[] | undefined {
   if (kind === "temperature") return ["C", "degC", "F", "degF"];
-  if (kind === "flow_rate") return ["m3/h", "m3/s", "L/s", "cfm", "gpm"];
+  if (kind === "flow_rate") {
+    return symbols.some((symbol) => /steam/u.test(compactSymbol(symbol)))
+      ? ["kg/s", "kg/h", "g/s", "lb/s", "lb/h"]
+      : ["m3/h", "m3/s", "L/s", "cfm", "gpm"];
+  }
   if (kind === "power") return ["W", "kW"];
   if (kind === "current") return ["A", "amp"];
   if (kind === "pressure") return ["Pa", "kPa", "bar", "psi", "inH2O"];
@@ -325,8 +332,11 @@ function importedRequiredPoint(rule: ImportedEquipmentFddRule, symbols: string[]
     : brickSemantics.length > 0
       ? [...new Set(brickSemantics)].join(" / ")
       : `${pointLabel} source point (Brick class unavailable)`;
-  const units = acceptableUnits(kind);
-  const persistenceDays = rule.persistenceMinutes / (24 * 60);
+  const units = acceptableUnits(kind, symbols);
+  const persistenceMinutes = "persistenceMinutes" in rule && typeof rule.persistenceMinutes === "number"
+    ? rule.persistenceMinutes
+    : undefined;
+  const persistenceDays = persistenceMinutes === undefined ? undefined : persistenceMinutes / (24 * 60);
   return {
     slot: labels.map(slotSymbol).join("_or_"),
     label: pointLabel,
@@ -338,10 +348,12 @@ function importedRequiredPoint(rule: ImportedEquipmentFddRule, symbols: string[]
     keywords: [...new Set([...labels, ...descriptions, ...aliases, ...brickClasses, ...brickSemantics])],
     sourceSymbols: labels,
     ...(brickClasses.length > 0 ? { sourceBrickClasses: brickClasses } : {}),
-    historyRequirement: {
-      minDays: persistenceDays,
-      preferredDays: persistenceDays
-    }
+    ...(persistenceDays === undefined ? {} : {
+      historyRequirement: {
+        minDays: persistenceDays,
+        preferredDays: persistenceDays
+      }
+    })
   };
 }
 
@@ -384,6 +396,20 @@ function definitionIssuesForRule(rule: ImportedEquipmentFddRule): string[] {
 }
 
 function windowParameter(rule: ImportedEquipmentFddRule): FddParameterSpec {
+  if ("persistenceSamples" in rule && typeof rule.persistenceSamples === "number") {
+    return {
+      key: "window_samples",
+      label: "Persistence samples",
+      type: "number",
+      defaultValue: rule.persistenceSamples,
+      unit: "samples",
+      min: 1,
+      max: 10_000,
+      step: 1,
+      description: `Consecutive sample count N imported from ${rule.id}; the source does not define a sampling interval.`,
+      editable: true
+    };
+  }
   return {
     key: "window_minutes",
     label: "Persistence window",
@@ -452,13 +478,13 @@ export function importedEquipmentFddAlgorithms(): FddAlgorithm[] {
 }
 
 export const IMPORTED_EQUIPMENT_FDD_COUNTS = {
-  total: 111,
-  ahu: 44,
+  total: 131,
+  ahu: 64,
   fcu: 20,
   pump: 18,
   cooling_tower: 12,
   vav: 17,
-  implementation_ready: 43,
-  requires_configuration: 46,
-  requires_review: 22
+  implementation_ready: 46,
+  requires_configuration: 64,
+  requires_review: 21
 } as const;
