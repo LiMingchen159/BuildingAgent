@@ -7087,10 +7087,11 @@ export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
       return sendError(request, reply, 401, "auth_invalid", "Invalid email or password.");
     }
 
-    const token = issueTokenForUser(store, user.id);
+    const issuedToken = issueTokenForUser(store, user.id);
+    const token = issuedToken.token;
     const ttlMs = getTokenTtlMs(env);
-    let shouldPersist = false;
-    if (token.startsWith("ba_") && ttlMs !== null && ensureTokenMeta(store, token, ttlMs)) {
+    let shouldPersist = issuedToken.storeChanged;
+    if (token.startsWith("ba_") && ensureTokenMeta(store, token, ttlMs)) {
       shouldPersist = true;
     }
     if (!store.sessionsByToken[token]) {
