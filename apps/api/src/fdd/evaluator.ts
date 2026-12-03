@@ -102,12 +102,25 @@ function fddInputBoolean(inputs: Record<string, number>, role: string): boolean 
   return typeof value === "number" ? value > 0.5 : undefined;
 }
 
+function fddEquipmentStatusOnValue(value: number, projectId?: string): boolean {
+  // Element's enumerated binary status convention is 5=ON and 9=OFF. Keep it
+  // project-scoped so another site's numeric status enum is never reinterpreted.
+  if (projectId === "project_element" && value === 5) return true;
+  if (projectId === "project_element" && value === 9) return false;
+  return value > 0.5;
+}
+
+function fddEquipmentStatusOn(inputs: Record<string, number>, role: string, projectId?: string): boolean | undefined {
+  const value = fddInput(inputs, role);
+  return typeof value === "number" ? fddEquipmentStatusOnValue(value, projectId) : undefined;
+}
+
 function fddChillerRunningEvidence(
   instance: DerivedMetricInstance,
   inputs: Record<string, number>
 ): { running?: boolean; reason?: string; derivedValues: Record<string, number> } {
   const runStatus = fddInput(inputs, "chiller_status");
-  const runStatusBoolean = fddInputBoolean(inputs, "chiller_status");
+  const runStatusBoolean = fddEquipmentStatusOn(inputs, "chiller_status", instance.projectId);
   const power = fddInput(inputs, "chiller_running_power") ?? fddInput(inputs, "chiller_power");
   const minPower = numericFddParameter(
     instance,
@@ -480,32 +493,43 @@ function fddSeriesDelta(points: MaterializerNumericPoint[], targetMs: number, wi
   };
 }
 
-function fddThresholdFall(points: MaterializerNumericPoint[], targetMs: number, windowMinutes: number, threshold: number): boolean | null {
+function fddAdjacentDelta(points: MaterializerNumericPoint[], targetMs: number): { delta: number; minutes: number } | null {
+  const eligible = points.filter((point) => point.ms <= targetMs);
+  const current = eligible[eligible.length - 1];
+  const previous = eligible[eligible.length - 2];
+  if (!current || !previous || current.ms === previous.ms) return null;
+  return {
+    delta: current.value - previous.value,
+    minutes: (current.ms - previous.ms) / 60_000
+  };
+}
+
+function fddChillerStatusFall(points: MaterializerNumericPoint[], targetMs: number, windowMinutes: number, projectId?: string): boolean | null {
   const window = fddSeriesWindow(points, targetMs, windowMinutes);
   if (window.length < 2) return null;
   for (let index = 1; index < window.length; index += 1) {
-    if (window[index - 1]!.value > threshold && window[index]!.value <= threshold) return true;
+    if (fddEquipmentStatusOnValue(window[index - 1]!.value, projectId) && !fddEquipmentStatusOnValue(window[index]!.value, projectId)) return true;
   }
   return false;
 }
 
-function fddLatestThresholdFallMs(
+function fddLatestChillerStatusFallMs(
   points: MaterializerNumericPoint[],
   targetMs: number,
   lookbackMinutes: number,
-  threshold: number
+  projectId?: string
 ): number | null {
   const window = fddSeriesWindow(points, targetMs, lookbackMinutes);
   let latest: number | null = null;
   for (let index = 1; index < window.length; index += 1) {
-    if (window[index - 1]!.value > threshold && window[index]!.value <= threshold) {
+    if (fddEquipmentStatusOnValue(window[index - 1]!.value, projectId) && !fddEquipmentStatusOnValue(window[index]!.value, projectId)) {
       latest = window[index]!.ms;
     }
   }
   return latest;
 }
 
-function fddChillerShutdownEdgeSample({
+function fddChillerShutdownStatusEdgeSample({
   ruleLabel,
   currentFaultCondition,
   derivedValues,
@@ -513,8 +537,8 @@ function fddChillerShutdownEdgeSample({
   targetMs,
   toleranceMs,
   windowMinutes,
-  runningPowerMinKw,
   transitionLookbackMinutes,
+  projectId,
   previousState
 }: {
   ruleLabel: string;
@@ -524,11 +548,11 @@ function fddChillerShutdownEdgeSample({
   targetMs: number;
   toleranceMs: number;
   windowMinutes: number;
-  runningPowerMinKw: number;
   transitionLookbackMinutes: number;
+  projectId?: string;
   previousState?: FddRuleEvaluationState;
 }): FddRuleEvaluation {
-  const powerSeries = seriesByRole.get("chiller_running_power") ?? [];
+  const statusSeries = seriesByRole.get("chiller_status") ?? [];
   const commandSeries = seriesByRole.get("chiller_command") ?? [];
   const baseDerivedValues = {
     ...derivedValues,
@@ -538,7 +562,7 @@ function fddChillerShutdownEdgeSample({
   if (!currentFaultCondition) {
     return fddFaultSample(
       false,
-      `${ruleLabel} edge state is reset because command or grounded running-power evidence no longer indicates an abnormal stopped condition.`,
+      `${ruleLabel} edge state is reset because command or chiller status no longer indicates an abnormal stopped condition.`,
       {
         ...baseDerivedValues,
         edgeEventPending: 0,
@@ -550,11 +574,11 @@ function fddChillerShutdownEdgeSample({
     );
   }
 
-  const latestRawFallMs = fddLatestThresholdFallMs(
-    powerSeries,
+  const latestRawFallMs = fddLatestChillerStatusFallMs(
+    statusSeries,
     targetMs,
     transitionLookbackMinutes,
-    runningPowerMinKw
+    projectId
   );
   const previousDerived = previousState?.derivedValues;
   const previousEventStartMs = previousDerived?.edgeEventStartedAtMs;
@@ -567,11 +591,11 @@ function fddChillerShutdownEdgeSample({
     && typeof previousLastSampleMs === "number"
     && previousLastSampleMs < targetMs;
 
-  // A command-off or power recovery acknowledges/resets the prior edge. A
+  // A command-off or status recovery acknowledges/resets the prior edge. A
   // later, newly observed high-to-low transition starts a new event instead.
   const resetAfterPrevious = previousStateUsable && [
     ...commandSeries.filter((point) => point.ms > previousLastSampleMs! && point.ms <= targetMs && point.value <= 0.5),
-    ...powerSeries.filter((point) => point.ms > previousLastSampleMs! && point.ms <= targetMs && point.value > runningPowerMinKw)
+    ...statusSeries.filter((point) => point.ms > previousLastSampleMs! && point.ms <= targetMs && fddEquipmentStatusOnValue(point.value, projectId))
   ].some((point) => !latestRawFallMs || point.ms >= latestRawFallMs);
   const carryPrevious = previousStateUsable && !resetAfterPrevious
     ? previousEventStartMs
@@ -580,7 +604,7 @@ function fddChillerShutdownEdgeSample({
   if (typeof eventStartMs !== "number") {
     return fddFaultSample(
       false,
-      `${ruleLabel} stopped condition is present, but no grounded running-power fall edge is available to distinguish shutdown from a failed start.`,
+      `${ruleLabel} stopped condition is present, but no chiller-status ON-to-OFF edge is available to distinguish shutdown from a failed start.`,
       {
         ...baseDerivedValues,
         edgeEventPending: 0,
@@ -593,8 +617,8 @@ function fddChillerShutdownEdgeSample({
   }
 
   const lowConfirmationTimes = new Set<number>();
-  for (const point of powerSeries) {
-    if (point.ms < eventStartMs || point.ms > targetMs || point.value > runningPowerMinKw) continue;
+  for (const point of statusSeries) {
+    if (point.ms < eventStartMs || point.ms > targetMs || fddEquipmentStatusOnValue(point.value, projectId)) continue;
     const command = materializerNearestNumericPoint(commandSeries, point.ms, toleranceMs);
     if (command && command.value > 0.5) lowConfirmationTimes.add(point.ms);
   }
@@ -621,29 +645,27 @@ function fddChillerShutdownEdgeSample({
   if (persisted) {
     return fddFaultSample(
       true,
-      `${ruleLabel} running-power fall remained commanded and below threshold for at least ${windowMinutes} min across ${lowSampleCount} distinct polls; the edge event is latched until command-off or power recovery.`,
+      `${ruleLabel} status remained OFF while commanded ON for at least ${windowMinutes} min across ${lowSampleCount} distinct polls after the ON-to-OFF edge; the event is latched until command-off or status recovery.`,
       edgeDerivedValues
     );
   }
   return fddFaultSample(
     false,
-    `${ruleLabel} running-power fall is pending confirmation (${lowSampleCount} distinct low poll${lowSampleCount === 1 ? "" : "s"}, ${Number(elapsedMinutes.toFixed(2))}/${windowMinutes} min).`,
+    `${ruleLabel} status ON-to-OFF edge is pending confirmation (${lowSampleCount} distinct OFF poll${lowSampleCount === 1 ? "" : "s"}, ${Number(elapsedMinutes.toFixed(2))}/${windowMinutes} min).`,
     edgeDerivedValues
   );
 }
 
-function fddStuckEvidence(
+function fddAdjacentStuckEvidence(
   seriesByRole: Map<string, MaterializerNumericPoint[]>,
   role: string,
   targetMs: number,
-  windowMinutes: number,
   epsilon: number
-): { stuck: boolean; samples: number; delta: number; spanMinutes: number } | null {
-  const delta = fddSeriesDelta(seriesByRole.get(role) ?? [], targetMs, windowMinutes);
+): { stuck: boolean; delta: number; spanMinutes: number } | null {
+  const delta = fddAdjacentDelta(seriesByRole.get(role) ?? [], targetMs);
   if (!delta) return null;
   return {
-    stuck: Math.abs(delta.delta) <= epsilon,
-    samples: delta.count,
+    stuck: Math.abs(delta.delta) < epsilon,
     delta: delta.delta,
     spanMinutes: delta.minutes
   };
@@ -736,18 +758,114 @@ function evaluateImportedChillerDocRule(
     evaluate
   });
 
+  const pairedTemperatureSensorRule = ({
+    ruleLabel,
+    primaryRole,
+    counterpartRole,
+    minKey,
+    maxKey,
+    fallbackMax,
+    inconsistent
+  }: {
+    ruleLabel: string;
+    primaryRole: string;
+    counterpartRole: string;
+    minKey: string;
+    maxKey: string;
+    fallbackMax: number;
+    inconsistent: (primary: number, counterpart: number) => boolean;
+  }): FddRuleEvaluation => windowed(ruleLabel, [primaryRole, counterpartRole], (sample, sampleMs) => {
+    const values = requiredValues(sample, [primaryRole, counterpartRole]);
+    if (!values) return missingInputResult([primaryRole, counterpartRole]);
+    const min = numericFddParameter(instance, minKey, 0);
+    const max = numericFddParameter(instance, maxKey, fallbackMax);
+    const epsilon = numericFddParameter(instance, "temp_delta_epsilon", 0.01);
+    const primary = valueFor(values, primaryRole);
+    const counterpart = valueFor(values, counterpartRole);
+    const stuck = fddAdjacentStuckEvidence(seriesByRole, primaryRole, sampleMs, epsilon);
+    if (!stuck) return { calculable: false, fault: false, reason: `Not enough adjacent ${primaryRole} history to evaluate the sensor rule.` };
+    const inconsistentValue = inconsistent(primary, counterpart);
+    return {
+      calculable: true,
+      fault: rangeFault(primary, min, max) || stuck.stuck || inconsistentValue,
+      derivedValues: { primary, counterpart, min, max, epsilon, inconsistent: inconsistentValue ? 1 : 0, stuck: stuck.stuck ? 1 : 0, sensorDelta: stuck.delta }
+    };
+  }, primaryRole);
+
+  const flowSensorRule = ({
+    ruleLabel,
+    flowRole,
+    pumpRole,
+    minKey,
+    maxKey
+  }: {
+    ruleLabel: string;
+    flowRole: string;
+    pumpRole: string;
+    minKey: string;
+    maxKey: string;
+  }): FddRuleEvaluation => windowed(ruleLabel, [flowRole, "chiller_status", pumpRole], (sample, sampleMs) => {
+    const values = requiredValues(sample, [flowRole, "chiller_status", pumpRole]);
+    if (!values) return missingInputResult([flowRole, "chiller_status", pumpRole]);
+    const min = numericFddParameter(instance, minKey, 10);
+    const max = numericFddParameter(instance, maxKey, 10000);
+    const epsilon = numericFddParameter(instance, "flow_delta_epsilon", 0.02);
+    const flow = valueFor(values, flowRole);
+    const stuck = fddAdjacentStuckEvidence(seriesByRole, flowRole, sampleMs, epsilon);
+    if (!stuck) return { calculable: false, fault: false, reason: `Not enough adjacent ${flowRole} history to evaluate the sensor rule.` };
+    const chillerOn = fddEquipmentStatusOnValue(valueFor(values, "chiller_status"), instance.projectId);
+    const pumpOn = fddEquipmentStatusOnValue(valueFor(values, pumpRole), instance.projectId);
+    const zeroWhileRunning = chillerOn && pumpOn && flow === 0;
+    return {
+      calculable: true,
+      fault: rangeFault(flow, min, max) || stuck.stuck || zeroWhileRunning,
+      derivedValues: { flow, min, max, epsilon, chillerOn: chillerOn ? 1 : 0, pumpOn: pumpOn ? 1 : 0, zeroWhileRunning: zeroWhileRunning ? 1 : 0, stuck: stuck.stuck ? 1 : 0, sensorDelta: stuck.delta }
+    };
+  }, flowRole);
+
+  const differentialPressureSensorRule = ({
+    ruleLabel,
+    flowRole,
+    pressureRole,
+    minKey,
+    maxKey
+  }: {
+    ruleLabel: string;
+    flowRole: string;
+    pressureRole: string;
+    minKey: string;
+    maxKey: string;
+  }): FddRuleEvaluation => windowed(ruleLabel, [flowRole, pressureRole], (sample, sampleMs) => {
+    const values = requiredValues(sample, [flowRole, pressureRole]);
+    if (!values) return missingInputResult([flowRole, pressureRole]);
+    const min = numericFddParameter(instance, minKey, 0);
+    const max = numericFddParameter(instance, maxKey, 1000);
+    const epsilon = numericFddParameter(instance, "dp_delta_epsilon", 0.05);
+    const flow = valueFor(values, flowRole);
+    const dp = valueFor(values, pressureRole);
+    const stuck = fddAdjacentStuckEvidence(seriesByRole, pressureRole, sampleMs, epsilon);
+    if (!stuck) return { calculable: false, fault: false, reason: `Not enough adjacent ${pressureRole} history to evaluate the sensor rule.` };
+    const positiveFlowZeroPressure = flow > 0 && dp === 0;
+    return {
+      calculable: true,
+      fault: rangeFault(dp, min, max) || stuck.stuck || positiveFlowZeroPressure,
+      derivedValues: { flow, dp, min, max, epsilon, positiveFlowZeroPressure: positiveFlowZeroPressure ? 1 : 0, stuck: stuck.stuck ? 1 : 0, sensorDelta: stuck.delta }
+    };
+  }, pressureRole);
+
   switch (key) {
     case "chiller_ch_01_commanded_fails_to_start":
       return windowed("CH-01 Commanded chiller fails to start", ["chiller_command", "chiller_status", "chiller_power"], (sample) => {
         const values = requiredValues(sample, ["chiller_command", "chiller_status", "chiller_power"]);
         if (!values) return missingInputResult(["chiller_command", "chiller_status", "chiller_power"]);
         const commandOn = valueFor(values, "chiller_command") > 0.5;
-        const runningEvidence = fddChillerRunningEvidence(instance, values);
-        if (runningEvidence.running === undefined) return { calculable: false, fault: false, reason: "No grounded chiller running evidence is available." };
+        const statusOn = fddEquipmentStatusOnValue(valueFor(values, "chiller_status"), instance.projectId);
+        const chillerPower = valueFor(values, "chiller_power");
+        const powerOnThresholdKw = numericFddParameter(instance, "power_on_threshold_kw", 0.1);
         return {
           calculable: true,
-          fault: commandOn && !runningEvidence.running,
-          derivedValues: { commandOn: commandOn ? 1 : 0, running: runningEvidence.running ? 1 : 0, ...runningEvidence.derivedValues }
+          fault: commandOn && !statusOn && chillerPower < powerOnThresholdKw,
+          derivedValues: { commandOn: commandOn ? 1 : 0, statusOn: statusOn ? 1 : 0, chillerPower, powerOnThresholdKw }
         };
       }, "chiller_power");
 
@@ -756,75 +874,70 @@ function evaluateImportedChillerDocRule(
         const values = requiredValues(sample, ["chiller_command", "chiller_status", "chiller_power"]);
         if (!values) return missingInputResult(["chiller_command", "chiller_status", "chiller_power"]);
         const commandOn = valueFor(values, "chiller_command") > 0.5;
-        const runningEvidence = fddChillerRunningEvidence(instance, values);
-        if (runningEvidence.running === undefined) return { calculable: false, fault: false, reason: "No grounded chiller running evidence is available." };
+        const statusOn = fddEquipmentStatusOnValue(valueFor(values, "chiller_status"), instance.projectId);
+        const chillerPower = valueFor(values, "chiller_power");
+        const powerOnThresholdKw = numericFddParameter(instance, "power_on_threshold_kw", 0.1);
         return {
           calculable: true,
-          fault: !commandOn && runningEvidence.running,
-          derivedValues: { commandOn: commandOn ? 1 : 0, running: runningEvidence.running ? 1 : 0, ...runningEvidence.derivedValues }
+          fault: !commandOn && (statusOn || chillerPower > powerOnThresholdKw),
+          derivedValues: { commandOn: commandOn ? 1 : 0, statusOn: statusOn ? 1 : 0, chillerPower, powerOnThresholdKw }
         };
       }, "chiller_power");
 
     case "chiller_ch_03_abnormal_shutdown":
       {
-        const roles = ["chiller_command", "chiller_status", "chiller_alarm", "chiller_running_power"];
+        const roles = ["chiller_command", "chiller_status", "chiller_alarm"];
         const values = requiredValues(inputs, roles);
         if (!values) return fddInvalidSample(`Missing required FDD input(s): ${roles.join(", ")}.`);
         const commandOn = valueFor(values, "chiller_command") > 0.5;
+        const statusOn = fddEquipmentStatusOnValue(valueFor(values, "chiller_status"), instance.projectId);
         const alarmOn = valueFor(values, "chiller_alarm") > 0.5;
-        const runningEvidence = fddChillerRunningEvidence(instance, values);
-        if (runningEvidence.running === undefined) {
-          return fddInvalidSample("No grounded chiller running-power evidence is available.");
-        }
-        const runningPowerMinKw = numericFddParameter(instance, "running_power_min_kw", 10);
         // Element is commonly polled every ~15 minutes while CH-03's source
         // persistence window is 5 minutes. The high-to-low edge can inspect
         // the previous aligned poll. Confirmation still requires two distinct
-        // low polls and at least the configured wall-clock persistence time.
+        // OFF polls and at least the configured wall-clock persistence time.
         const transitionLookbackMinutes = Math.max(windowMinutes, toleranceMs * 2 / 60_000);
-        const fell = fddThresholdFall(
-          seriesByRole.get("chiller_running_power") ?? [],
+        const fell = fddChillerStatusFall(
+          seriesByRole.get("chiller_status") ?? [],
           targetMs,
           transitionLookbackMinutes,
-          runningPowerMinKw
+          instance.projectId
         );
         if (fell === null && !previousState?.derivedValues?.edgeEventPending && !previousState?.derivedValues?.edgeEventLatched) {
-          return fddInvalidSample("Not enough grounded running-power history to detect shutdown.");
+          return fddInvalidSample("Not enough chiller-status history to detect an ON-to-OFF shutdown edge.");
         }
-        return fddChillerShutdownEdgeSample({
+        return fddChillerShutdownStatusEdgeSample({
           ruleLabel: "CH-03 Abnormal chiller shutdown",
-          currentFaultCondition: commandOn && !runningEvidence.running,
+          currentFaultCondition: commandOn && !statusOn,
           derivedValues: {
             commandOn: commandOn ? 1 : 0,
-            running: runningEvidence.running ? 1 : 0,
+            statusOn: statusOn ? 1 : 0,
             alarmOn: alarmOn ? 1 : 0,
-            runningPowerFell: fell ? 1 : 0,
-            transitionLookbackMinutes,
-            ...runningEvidence.derivedValues
+            statusFell: fell ? 1 : 0,
+            transitionLookbackMinutes
           },
           seriesByRole,
           targetMs,
           toleranceMs,
           windowMinutes,
-          runningPowerMinKw,
           transitionLookbackMinutes,
+          projectId: instance.projectId,
           ...(previousState ? { previousState } : {})
         });
       }
 
     case "chiller_ch_04_running_no_cooling_output":
-      return windowed("CH-04 Chiller running with no cooling output", ["chiller_status", "chiller_power", "chw_supply_temp", "chw_return_temp"], (sample) => {
-        const values = requiredValues(sample, ["chiller_status", "chiller_power", "chw_supply_temp", "chw_return_temp"]);
-        if (!values) return missingInputResult(["chiller_status", "chiller_power", "chw_supply_temp", "chw_return_temp"]);
-        const powerOnThresholdKw = numericFddParameter(instance, "power_on_threshold_kw", 10);
+      return windowed("CH-04 Chiller running with no cooling output", ["chiller_power", "chw_supply_temp", "chw_return_temp"], (sample) => {
+        const values = requiredValues(sample, ["chiller_power", "chw_supply_temp", "chw_return_temp"]);
+        if (!values) return missingInputResult(["chiller_power", "chw_supply_temp", "chw_return_temp"]);
+        const powerOnThresholdKw = numericFddParameter(instance, "power_on_threshold_kw", 0.1);
         const deltaTMin = numericFddParameter(instance, "delta_t_min", 1.7);
         const deltaT = valueFor(values, "chw_return_temp") - valueFor(values, "chw_supply_temp");
-        const statusOn = valueFor(values, "chiller_status") > 0.5;
         const chillerPower = valueFor(values, "chiller_power");
         return {
           calculable: true,
-          fault: statusOn && chillerPower > powerOnThresholdKw && deltaT < deltaTMin,
-          derivedValues: { statusOn: statusOn ? 1 : 0, chillerPower, powerOnThresholdKw, deltaT, deltaTMin }
+          fault: chillerPower > powerOnThresholdKw && deltaT < deltaTMin,
+          derivedValues: { chillerPower, powerOnThresholdKw, deltaT, deltaTMin }
         };
       }, "chw_return_temp");
 
@@ -833,7 +946,7 @@ function evaluateImportedChillerDocRule(
         const values = requiredValues(sample, ["chiller_status", "part_load_ratio"]);
         if (!values) return missingInputResult(["chiller_status", "part_load_ratio"]);
         const plrMin = numericFddParameter(instance, "plr_min", 0.3);
-        const statusOn = valueFor(values, "chiller_status") > 0.5;
+        const statusOn = fddEquipmentStatusOnValue(valueFor(values, "chiller_status"), instance.projectId);
         const partLoadRatio = valueFor(values, "part_load_ratio");
         return {
           calculable: true,
@@ -844,19 +957,17 @@ function evaluateImportedChillerDocRule(
 
     case "chiller_ch_06_loading_response_fault":
       return windowed("CH-06 Loading command response", ["load_command", "load_actual", "chiller_power"], (_sample, sampleMs) => {
-        const command = fddSeriesDelta(seriesByRole.get("load_command") ?? [], sampleMs, windowMinutes);
-        const actual = fddSeriesDelta(seriesByRole.get("load_actual") ?? [], sampleMs, windowMinutes);
-        const power = fddSeriesDelta(seriesByRole.get("chiller_power") ?? [], sampleMs, windowMinutes);
+        const command = fddAdjacentDelta(seriesByRole.get("load_command") ?? [], sampleMs);
+        const actual = fddAdjacentDelta(seriesByRole.get("load_actual") ?? [], sampleMs);
+        const power = fddAdjacentDelta(seriesByRole.get("chiller_power") ?? [], sampleMs);
         if (!command || !actual || !power) return { calculable: false, fault: false, reason: "Not enough load command, load actual, or power history to detect response." };
-        const responseDeadbandPercent = numericFddParameter(instance, "response_deadband_percent", 5);
         return {
           calculable: true,
-          fault: command.delta > responseDeadbandPercent && actual.delta <= responseDeadbandPercent && power.delta <= responseDeadbandPercent,
+          fault: command.delta > 0 && (actual.delta === 0 || power.delta === 0),
           derivedValues: {
             loadCommandDelta: command.delta,
             loadActualDelta: actual.delta,
-            chillerPowerDelta: power.delta,
-            responseDeadbandPercent
+            chillerPowerDelta: power.delta
           }
         };
       }, "load_command");
@@ -865,24 +976,20 @@ function evaluateImportedChillerDocRule(
       return windowed("CH-07 Unloading failure", ["load_command", "load_actual", "chiller_power", "chw_supply_temp", "chw_supply_temp_setpoint"], (sample, sampleMs) => {
         const values = requiredValues(sample, ["chw_supply_temp", "chw_supply_temp_setpoint"]);
         if (!values) return missingInputResult(["chw_supply_temp", "chw_supply_temp_setpoint"]);
-        const command = fddSeriesDelta(seriesByRole.get("load_command") ?? [], sampleMs, windowMinutes);
-        const actual = fddSeriesDelta(seriesByRole.get("load_actual") ?? [], sampleMs, windowMinutes);
-        const power = fddSeriesDelta(seriesByRole.get("chiller_power") ?? [], sampleMs, windowMinutes);
+        const command = fddAdjacentDelta(seriesByRole.get("load_command") ?? [], sampleMs);
+        const actual = fddAdjacentDelta(seriesByRole.get("load_actual") ?? [], sampleMs);
+        const power = fddAdjacentDelta(seriesByRole.get("chiller_power") ?? [], sampleMs);
         if (!command || !actual || !power) return { calculable: false, fault: false, reason: "Not enough unload command, load actual, or power history to detect response." };
-        const responseDeadbandPercent = numericFddParameter(instance, "response_deadband_percent", 5);
-        const setpointDeadband = numericFddParameter(instance, "setpoint_deadband", 0.1);
-        const supplyBelowSetpoint = valueFor(values, "chw_supply_temp") < valueFor(values, "chw_supply_temp_setpoint") - setpointDeadband;
+        const supplyBelowSetpoint = valueFor(values, "chw_supply_temp") < valueFor(values, "chw_supply_temp_setpoint");
         return {
           calculable: true,
-          fault: command.delta < -responseDeadbandPercent && (actual.delta >= -responseDeadbandPercent || power.delta >= -responseDeadbandPercent) && supplyBelowSetpoint,
+          fault: command.delta < 0 && (actual.delta >= 0 || power.delta >= 0) && supplyBelowSetpoint,
           derivedValues: {
             loadCommandDelta: command.delta,
             loadActualDelta: actual.delta,
             chillerPowerDelta: power.delta,
             chwSupplyTemp: valueFor(values, "chw_supply_temp"),
-            chwSupplyTempSetpoint: valueFor(values, "chw_supply_temp_setpoint"),
-            responseDeadbandPercent,
-            setpointDeadband
+            chwSupplyTempSetpoint: valueFor(values, "chw_supply_temp_setpoint")
           }
         };
       }, "load_command");
@@ -913,21 +1020,22 @@ function evaluateImportedChillerDocRule(
         const loadHighPercent = numericFddParameter(instance, "load_high_percent", 95);
         const supplyDelta = valueFor(values, "chw_supply_temp") - valueFor(values, "chw_supply_temp_setpoint");
         const loadActual = valueFor(values, "load_actual");
-        return { calculable: true, fault: supplyDelta > chwSupplyLoadDelta && loadActual >= loadHighPercent, derivedValues: { supplyDelta, loadActual, chwSupplyLoadDelta, loadHighPercent } };
+        return { calculable: true, fault: supplyDelta > chwSupplyLoadDelta && loadActual > loadHighPercent, derivedValues: { supplyDelta, loadActual, chwSupplyLoadDelta, loadHighPercent } };
       }, "chw_supply_temp");
 
     case "chiller_ch_11_chw_supply_temp_hunting":
       return windowed("CH-11 Chilled water supply temperature hunting", ["chw_supply_temp", "chw_supply_temp_setpoint"], (_sample, sampleMs) => {
+        const observationWindowMinutes = numericFddParameter(instance, "observation_window_minutes", 60);
         const supplySeries = seriesByRole.get("chw_supply_temp") ?? [];
-        const std = rollingStd(supplySeries, sampleMs, windowMinutes * 60 * 1000);
-        const crossings = fddCrossingCount(seriesByRole, "chw_supply_temp", "chw_supply_temp_setpoint", sampleMs, toleranceMs, windowMinutes);
+        const std = rollingStd(supplySeries, sampleMs, observationWindowMinutes * 60 * 1000);
+        const crossings = fddCrossingCount(seriesByRole, "chw_supply_temp", "chw_supply_temp_setpoint", sampleMs, toleranceMs, observationWindowMinutes);
         if (!std || crossings === null) return { calculable: false, fault: false, reason: "Not enough CHW supply temperature history to detect hunting." };
         const supplyTempStdThreshold = numericFddParameter(instance, "supply_temp_std_threshold", 1);
-        const crossingCountMin = numericFddParameter(instance, "crossing_count_min", 2);
+        const crossingCountMin = numericFddParameter(instance, "crossing_count_min", 3);
         return {
           calculable: true,
           fault: crossings >= crossingCountMin && std.std > supplyTempStdThreshold,
-          derivedValues: { rollingStd: std.std, sampleCount: std.count, crossings, supplyTempStdThreshold, crossingCountMin }
+          derivedValues: { rollingStd: std.std, sampleCount: std.count, crossings, observationWindowMinutes, supplyTempStdThreshold, crossingCountMin }
         };
       }, "chw_supply_temp");
 
@@ -980,14 +1088,13 @@ function evaluateImportedChillerDocRule(
       return windowed("CH-19 Chilled water freezing risk", ["chw_supply_temp"], (sample) => compareRule(instance, sample, ["chw_supply_temp"], "chw_supply_temp", "freeze_temp_limit", 2, (value, threshold) => value < threshold), "chw_supply_temp");
 
     case "chiller_ch_20_chw_flow_while_off":
-      return windowed("CH-20 Chilled water flow while off", ["chiller_status", "chw_valve_command", "chw_flow_rate"], (sample) => {
-        const values = requiredValues(sample, ["chiller_status", "chw_valve_command", "chw_flow_rate"]);
-        if (!values) return missingInputResult(["chiller_status", "chw_valve_command", "chw_flow_rate"]);
-        const flowOffThreshold = numericFddParameter(instance, "flow_off_threshold", 0);
-        const statusOn = valueFor(values, "chiller_status") > 0.5;
-        const valveOpen = valueFor(values, "chw_valve_command") > 0.5;
+      return windowed("CH-20 Chilled water flow while off", ["chiller_status", "chw_valve_status", "chw_flow_rate"], (sample) => {
+        const values = requiredValues(sample, ["chiller_status", "chw_valve_status", "chw_flow_rate"]);
+        if (!values) return missingInputResult(["chiller_status", "chw_valve_status", "chw_flow_rate"]);
+        const statusOn = fddEquipmentStatusOnValue(valueFor(values, "chiller_status"), instance.projectId);
+        const valveOpen = fddEquipmentStatusOnValue(valueFor(values, "chw_valve_status"), instance.projectId);
         const flow = valueFor(values, "chw_flow_rate");
-        return { calculable: true, fault: !statusOn && !valveOpen && flow > flowOffThreshold, derivedValues: { statusOn: statusOn ? 1 : 0, valveOpen: valveOpen ? 1 : 0, flow, flowOffThreshold } };
+        return { calculable: true, fault: !statusOn && !valveOpen && flow > 0, derivedValues: { statusOn: statusOn ? 1 : 0, valveOpen: valveOpen ? 1 : 0, flow } };
       }, "chw_flow_rate");
 
     case "chiller_ch_21_reversed_chw_delta_t":
@@ -1067,97 +1174,50 @@ function evaluateImportedChillerDocRule(
     case "chiller_ch_34_low_discharge_pressure":
       return windowed("CH-34 Low discharge pressure", ["discharge_pressure"], (sample) => compareRule(instance, sample, ["discharge_pressure"], "discharge_pressure", "discharge_pressure_low", 400, (value, threshold) => value < threshold), "discharge_pressure");
 
-    case "chiller_ch_35_refrigerant_undercharge_or_leak":
-      return windowed("CH-35 Possible refrigerant undercharge or leakage", ["suction_pressure", "superheat_temp", "subcooling_temp"], (sample) => {
-        const values = requiredValues(sample, ["suction_pressure", "superheat_temp", "subcooling_temp"]);
-        if (!values) return missingInputResult(["suction_pressure", "superheat_temp", "subcooling_temp"]);
-        const suctionPressureLow = numericFddParameter(instance, "suction_pressure_low", 200);
-        const superheatHigh = numericFddParameter(instance, "superheat_high", 10);
-        const subcoolingLow = numericFddParameter(instance, "subcooling_low", 2);
-        const suctionPressure = valueFor(values, "suction_pressure");
-        const superheatTemp = valueFor(values, "superheat_temp");
-        const subcoolingTemp = valueFor(values, "subcooling_temp");
-        return {
-          calculable: true,
-          fault: suctionPressure < suctionPressureLow && superheatTemp > superheatHigh && subcoolingTemp < subcoolingLow,
-          derivedValues: { suctionPressure, superheatTemp, subcoolingTemp, suctionPressureLow, superheatHigh, subcoolingLow }
-        };
-      }, "suction_pressure");
+    case "chiller_ch_35_low_subcooling":
+      return windowed("CH-35 Low subcooling", ["subcooling_temp"], (sample) => compareRule(instance, sample, ["subcooling_temp"], "subcooling_temp", "subcooling_low", 2, (value, threshold) => value < threshold), "subcooling_temp");
 
-    case "chiller_ch_36_refrigerant_overcharge":
-      return windowed("CH-36 Possible refrigerant overcharge", ["discharge_pressure", "subcooling_temp", "chiller_power"], (sample) => {
-        const values = requiredValues(sample, ["discharge_pressure", "subcooling_temp", "chiller_power"]);
-        if (!values) return missingInputResult(["discharge_pressure", "subcooling_temp", "chiller_power"]);
-        const dischargePressureHigh = numericFddParameter(instance, "discharge_pressure_high", 1800);
-        const subcoolingHigh = numericFddParameter(instance, "subcooling_high", 10);
-        const powerHighKw = numericFddParameter(instance, "power_high_kw", 1000);
-        const dischargePressure = valueFor(values, "discharge_pressure");
-        const subcoolingTemp = valueFor(values, "subcooling_temp");
-        const chillerPower = valueFor(values, "chiller_power");
-        return {
-          calculable: true,
-          fault: dischargePressure > dischargePressureHigh && subcoolingTemp > subcoolingHigh && chillerPower > powerHighKw,
-          derivedValues: { dischargePressure, subcoolingTemp, chillerPower, dischargePressureHigh, subcoolingHigh, powerHighKw }
-        };
-      }, "discharge_pressure");
+    case "chiller_ch_36_high_subcooling":
+      return windowed("CH-36 High subcooling", ["subcooling_temp"], (sample) => compareRule(instance, sample, ["subcooling_temp"], "subcooling_temp", "subcooling_high", 10, (value, threshold) => value > threshold), "subcooling_temp");
 
-    case "chiller_ch_37_exv_underfeeding_or_stuck_closed":
-      return windowed("CH-37 EXV underfeeding or stuck closed", ["exv_position", "superheat_temp", "suction_pressure"], (sample) => {
-        const values = requiredValues(sample, ["exv_position", "superheat_temp", "suction_pressure"]);
-        if (!values) return missingInputResult(["exv_position", "superheat_temp", "suction_pressure"]);
-        const exvPositionLow = numericFddParameter(instance, "exv_position_low", 5);
-        const superheatHigh = numericFddParameter(instance, "superheat_high", 10);
-        const suctionPressureLow = numericFddParameter(instance, "suction_pressure_low", 200);
-        const exvPosition = valueFor(values, "exv_position");
-        const superheatTemp = valueFor(values, "superheat_temp");
-        const suctionPressure = valueFor(values, "suction_pressure");
-        return {
-          calculable: true,
-          fault: exvPosition < exvPositionLow && superheatTemp > superheatHigh && suctionPressure < suctionPressureLow,
-          derivedValues: { exvPosition, superheatTemp, suctionPressure, exvPositionLow, superheatHigh, suctionPressureLow }
-        };
-      }, "exv_position");
+    case "chiller_ch_37_low_superheat":
+      return windowed("CH-37 Low superheat", ["superheat_temp"], (sample) => compareRule(instance, sample, ["superheat_temp"], "superheat_temp", "superheat_low", 2, (value, threshold) => value < threshold), "superheat_temp");
 
-    case "chiller_ch_38_exv_overfeeding_or_stuck_open":
-      return windowed("CH-38 EXV overfeeding or stuck open", ["exv_position", "superheat_temp", "suction_pressure"], (sample) => {
-        const values = requiredValues(sample, ["exv_position", "superheat_temp", "suction_pressure"]);
-        if (!values) return missingInputResult(["exv_position", "superheat_temp", "suction_pressure"]);
-        const exvPositionHigh = numericFddParameter(instance, "exv_position_high", 95);
-        const superheatLow = numericFddParameter(instance, "superheat_low", 2);
-        const suctionPressureHigh = numericFddParameter(instance, "suction_pressure_high", 900);
-        const exvPosition = valueFor(values, "exv_position");
-        const superheatTemp = valueFor(values, "superheat_temp");
-        const suctionPressure = valueFor(values, "suction_pressure");
-        return {
-          calculable: true,
-          fault: exvPosition > exvPositionHigh && superheatTemp < superheatLow && suctionPressure > suctionPressureHigh,
-          derivedValues: { exvPosition, superheatTemp, suctionPressure, exvPositionHigh, superheatLow, suctionPressureHigh }
-        };
-      }, "exv_position");
+    case "chiller_ch_38_high_superheat":
+      return windowed("CH-38 High superheat", ["superheat_temp"], (sample) => compareRule(instance, sample, ["superheat_temp"], "superheat_temp", "superheat_high", 10, (value, threshold) => value > threshold), "superheat_temp");
 
-    case "chiller_ch_39_compressor_overload":
-      return windowed("CH-39 Compressor overload", ["compressor_current", "chiller_power"], (sample) => {
-        const values = requiredValues(sample, ["compressor_current", "chiller_power"]);
-        if (!values) return missingInputResult(["compressor_current", "chiller_power"]);
-        const currentHighAmp = numericFddParameter(instance, "current_high_amp", 500);
-        const powerHighKw = numericFddParameter(instance, "power_high_kw", 1000);
-        const compressorCurrent = valueFor(values, "compressor_current");
-        const chillerPower = valueFor(values, "chiller_power");
-        return {
-          calculable: true,
-          fault: compressorCurrent > currentHighAmp && chillerPower > powerHighKw,
-          derivedValues: { compressorCurrent, chillerPower, currentHighAmp, powerHighKw }
-        };
-      }, "compressor_current");
+    case "chiller_ch_39_low_exv_position":
+      return windowed("CH-39 Insufficient expansion valve opening", ["exv_position"], (sample) => compareRule(instance, sample, ["exv_position"], "exv_position", "exv_position_low", 5, (value, threshold) => value < threshold), "exv_position");
 
-    case "chiller_ch_40_low_chw_setpoint":
-      return windowed("CH-40 Low CHW supply temperature setpoint", ["chw_supply_temp_setpoint"], (sample) => compareRule(instance, sample, ["chw_supply_temp_setpoint"], "chw_supply_temp_setpoint", "chw_setpoint_low", 5, (value, threshold) => value < threshold), "chw_supply_temp_setpoint");
+    case "chiller_ch_40_high_exv_position":
+      return windowed("CH-40 Excessive or stuck-open expansion valve", ["exv_position"], (sample) => compareRule(instance, sample, ["exv_position"], "exv_position", "exv_position_high", 95, (value, threshold) => value > threshold), "exv_position");
 
-    case "chiller_ch_41_high_chw_setpoint":
-      return windowed("CH-41 High CHW supply temperature setpoint", ["chw_supply_temp_setpoint"], (sample) => compareRule(instance, sample, ["chw_supply_temp_setpoint"], "chw_supply_temp_setpoint", "chw_setpoint_high", 15.6, (value, threshold) => value > threshold), "chw_supply_temp_setpoint");
+    case "chiller_ch_41_high_compressor_current":
+      return windowed("CH-41 High compressor current", ["compressor_current"], (sample) => compareRule(instance, sample, ["compressor_current"], "compressor_current", "compressor_current_high", 500, (value, threshold) => value > threshold), "compressor_current");
 
-    case "chiller_ch_42_chw_setpoint_reset_failure":
-      return windowed("CH-42 CHW setpoint reset failure", ["chw_supply_temp_setpoint", "outside_air_temp"], (_sample, sampleMs) => {
+    case "chiller_ch_42_high_compressor_power":
+      return windowed("CH-42 High compressor power", ["chiller_power"], (sample) => compareRule(instance, sample, ["chiller_power"], "chiller_power", "compressor_power_high", 1000, (value, threshold) => value > threshold), "chiller_power");
+
+    case "chiller_ch_43_high_oil_supply_temp":
+      return windowed("CH-43 High lubricating oil supply temperature", ["oil_supply_temp"], (sample) => compareRule(instance, sample, ["oil_supply_temp"], "oil_supply_temp", "oil_supply_temp_high", 80, (value, threshold) => value > threshold), "oil_supply_temp");
+
+    case "chiller_ch_44_low_oil_supply_temp":
+      return windowed("CH-44 Low lubricating oil supply temperature", ["oil_supply_temp"], (sample) => compareRule(instance, sample, ["oil_supply_temp"], "oil_supply_temp", "oil_supply_temp_low", 20, (value, threshold) => value < threshold), "oil_supply_temp");
+
+    case "chiller_ch_45_high_oil_net_pressure":
+      return windowed("CH-45 High lubricating oil net pressure", ["oil_net_pressure"], (sample) => compareRule(instance, sample, ["oil_net_pressure"], "oil_net_pressure", "oil_net_pressure_high", 500, (value, threshold) => value > threshold), "oil_net_pressure");
+
+    case "chiller_ch_46_low_oil_net_pressure":
+      return windowed("CH-46 Low lubricating oil net pressure", ["oil_net_pressure"], (sample) => compareRule(instance, sample, ["oil_net_pressure"], "oil_net_pressure", "oil_net_pressure_low", 100, (value, threshold) => value < threshold), "oil_net_pressure");
+
+    case "chiller_ch_47_low_chw_setpoint":
+      return windowed("CH-47 Low CHW supply temperature setpoint", ["chw_supply_temp_setpoint"], (sample) => compareRule(instance, sample, ["chw_supply_temp_setpoint"], "chw_supply_temp_setpoint", "chw_setpoint_low", 5, (value, threshold) => value < threshold), "chw_supply_temp_setpoint");
+
+    case "chiller_ch_48_high_chw_setpoint":
+      return windowed("CH-48 High CHW supply temperature setpoint", ["chw_supply_temp_setpoint"], (sample) => compareRule(instance, sample, ["chw_supply_temp_setpoint"], "chw_supply_temp_setpoint", "chw_setpoint_high", 15.6, (value, threshold) => value > threshold), "chw_supply_temp_setpoint");
+
+    case "chiller_ch_49_chw_setpoint_reset_failure":
+      return windowed("CH-49 CHW setpoint reset failure", ["chw_supply_temp_setpoint", "outside_air_temp"], (_sample, sampleMs) => {
         const setpointDelta = fddSeriesDelta(seriesByRole.get("chw_supply_temp_setpoint") ?? [], sampleMs, windowMinutes);
         const oatDelta = fddSeriesDelta(seriesByRole.get("outside_air_temp") ?? [], sampleMs, windowMinutes);
         if (!setpointDelta || !oatDelta) return { calculable: false, fault: false, reason: "Not enough setpoint or outside air temperature history to detect reset behavior." };
@@ -1166,173 +1226,109 @@ function evaluateImportedChillerDocRule(
         return {
           calculable: true,
           fault: Math.abs(oatDelta.delta) > outsideAirChangeThreshold && Math.abs(setpointDelta.delta) <= setpointChangeEpsilon,
-          derivedValues: {
-            outsideAirTempDelta: oatDelta.delta,
-            chwSupplyTempSetpointDelta: setpointDelta.delta,
-            outsideAirChangeThreshold,
-            setpointChangeEpsilon
-          }
+          derivedValues: { outsideAirTempDelta: oatDelta.delta, chwSupplyTempSetpointDelta: setpointDelta.delta, outsideAirChangeThreshold, setpointChangeEpsilon }
         };
       }, "outside_air_temp");
 
-    case "chiller_ch_43_chw_supply_temp_sensor_fault":
-      return windowed("CH-43 CHW supply temperature sensor fault", ["chw_supply_temp", "chw_return_temp"], (sample, sampleMs) => {
-        const values = requiredValues(sample, ["chw_supply_temp", "chw_return_temp"]);
-        if (!values) return missingInputResult(["chw_supply_temp", "chw_return_temp"]);
-        const min = numericFddParameter(instance, "chw_supply_temp_min", 0);
-        const max = numericFddParameter(instance, "chw_supply_temp_max", 30);
-        const epsilon = numericFddParameter(instance, "temp_slope_epsilon", 0.01);
-        const consistencyDeadband = numericFddParameter(instance, "temp_consistency_deadband", 0.1);
-        const supply = valueFor(values, "chw_supply_temp");
-        const returnTemp = valueFor(values, "chw_return_temp");
-        const stuck = fddStuckEvidence(seriesByRole, "chw_supply_temp", sampleMs, windowMinutes, epsilon);
-        const inconsistent = supply > returnTemp + consistencyDeadband;
-        return {
-          calculable: true,
-          fault: rangeFault(supply, min, max) || Boolean(stuck?.stuck) || inconsistent,
-          derivedValues: { chwSupplyTemp: supply, chwReturnTemp: returnTemp, min, max, epsilon, inconsistent: inconsistent ? 1 : 0, stuck: stuck?.stuck ? 1 : 0, sensorDelta: stuck?.delta ?? 0 }
-        };
-      }, "chw_supply_temp");
+    case "chiller_ch_50_chw_supply_temp_sensor_fault":
+      return pairedTemperatureSensorRule({
+        ruleLabel: "CH-50 CHW supply temperature sensor fault",
+        primaryRole: "chw_supply_temp",
+        counterpartRole: "chw_return_temp",
+        minKey: "chw_supply_temp_min",
+        maxKey: "chw_supply_temp_max",
+        fallbackMax: 30,
+        inconsistent: (supply, returnTemp) => supply > returnTemp
+      });
 
-    case "chiller_ch_44_chw_return_temp_sensor_fault":
-      return windowed("CH-44 CHW return temperature sensor fault", ["chw_return_temp", "chw_supply_temp"], (sample, sampleMs) => {
-        const values = requiredValues(sample, ["chw_return_temp", "chw_supply_temp"]);
-        if (!values) return missingInputResult(["chw_return_temp", "chw_supply_temp"]);
-        const min = numericFddParameter(instance, "chw_return_temp_min", 0);
-        const max = numericFddParameter(instance, "chw_return_temp_max", 30);
-        const epsilon = numericFddParameter(instance, "temp_slope_epsilon", 0.01);
-        const consistencyDeadband = numericFddParameter(instance, "temp_consistency_deadband", 0.1);
-        const returnTemp = valueFor(values, "chw_return_temp");
-        const supply = valueFor(values, "chw_supply_temp");
-        const stuck = fddStuckEvidence(seriesByRole, "chw_return_temp", sampleMs, windowMinutes, epsilon);
-        const inconsistent = returnTemp < supply - consistencyDeadband;
-        return {
-          calculable: true,
-          fault: rangeFault(returnTemp, min, max) || Boolean(stuck?.stuck) || inconsistent,
-          derivedValues: { chwReturnTemp: returnTemp, chwSupplyTemp: supply, min, max, epsilon, inconsistent: inconsistent ? 1 : 0, stuck: stuck?.stuck ? 1 : 0, sensorDelta: stuck?.delta ?? 0 }
-        };
-      }, "chw_return_temp");
+    case "chiller_ch_51_chw_return_temp_sensor_fault":
+      return pairedTemperatureSensorRule({
+        ruleLabel: "CH-51 CHW return temperature sensor fault",
+        primaryRole: "chw_return_temp",
+        counterpartRole: "chw_supply_temp",
+        minKey: "chw_return_temp_min",
+        maxKey: "chw_return_temp_max",
+        fallbackMax: 30,
+        inconsistent: (returnTemp, supply) => returnTemp < supply
+      });
 
-    case "chiller_ch_45_chw_flow_sensor_fault":
-      return windowed("CH-45 CHW flow sensor fault", ["chw_flow_rate"], (sample, sampleMs) => {
-        const values = requiredValues(sample, ["chw_flow_rate"]);
-        if (!values) return missingInputResult(["chw_flow_rate"]);
-        const min = numericFddParameter(instance, "flow_min", 10);
-        const max = numericFddParameter(instance, "flow_max", 10000);
-        const epsilon = numericFddParameter(instance, "flow_slope_epsilon", 0.02);
-        const flow = valueFor(values, "chw_flow_rate");
-        const stuck = fddStuckEvidence(seriesByRole, "chw_flow_rate", sampleMs, windowMinutes, epsilon);
-        return {
-          calculable: true,
-          fault: rangeFault(flow, min, max) || Boolean(stuck?.stuck) || flow <= 0,
-          derivedValues: { flow, min, max, epsilon, stuck: stuck?.stuck ? 1 : 0, sensorDelta: stuck?.delta ?? 0 }
-        };
-      }, "chw_flow_rate");
+    case "chiller_ch_52_chw_flow_sensor_fault":
+      return flowSensorRule({
+        ruleLabel: "CH-52 CHW flow sensor fault",
+        flowRole: "chw_flow_rate",
+        pumpRole: "chw_pump_status",
+        minKey: "flow_min",
+        maxKey: "flow_max"
+      });
 
-    case "chiller_ch_46_cw_supply_temp_sensor_fault":
-      return windowed("CH-46 Condenser water supply temperature sensor fault", ["cw_supply_temp", "cw_return_temp"], (sample, sampleMs) => {
-        const values = requiredValues(sample, ["cw_supply_temp", "cw_return_temp"]);
-        if (!values) return missingInputResult(["cw_supply_temp", "cw_return_temp"]);
-        const min = numericFddParameter(instance, "cw_supply_temp_min", 0);
-        const max = numericFddParameter(instance, "cw_supply_temp_max", 45);
-        const epsilon = numericFddParameter(instance, "temp_slope_epsilon", 0.01);
-        const consistencyDeadband = numericFddParameter(instance, "temp_consistency_deadband", 0.1);
-        const supply = valueFor(values, "cw_supply_temp");
-        const returnTemp = valueFor(values, "cw_return_temp");
-        const stuck = fddStuckEvidence(seriesByRole, "cw_supply_temp", sampleMs, windowMinutes, epsilon);
-        const inconsistent = supply < returnTemp - consistencyDeadband;
-        return {
-          calculable: true,
-          fault: rangeFault(supply, min, max) || Boolean(stuck?.stuck) || inconsistent,
-          derivedValues: { cwSupplyTemp: supply, cwReturnTemp: returnTemp, min, max, epsilon, inconsistent: inconsistent ? 1 : 0, stuck: stuck?.stuck ? 1 : 0, sensorDelta: stuck?.delta ?? 0 }
-        };
-      }, "cw_supply_temp");
+    case "chiller_ch_53_cw_supply_temp_sensor_fault":
+      return pairedTemperatureSensorRule({
+        ruleLabel: "CH-53 Condenser water supply temperature sensor fault",
+        primaryRole: "cw_supply_temp",
+        counterpartRole: "cw_return_temp",
+        minKey: "cw_supply_temp_min",
+        maxKey: "cw_supply_temp_max",
+        fallbackMax: 45,
+        inconsistent: (supply, returnTemp) => supply < returnTemp
+      });
 
-    case "chiller_ch_47_cw_return_temp_sensor_fault":
-      return windowed("CH-47 Condenser water return temperature sensor fault", ["cw_return_temp", "cw_supply_temp"], (sample, sampleMs) => {
-        const values = requiredValues(sample, ["cw_return_temp", "cw_supply_temp"]);
-        if (!values) return missingInputResult(["cw_return_temp", "cw_supply_temp"]);
-        const min = numericFddParameter(instance, "cw_return_temp_min", 0);
-        const max = numericFddParameter(instance, "cw_return_temp_max", 45);
-        const epsilon = numericFddParameter(instance, "temp_slope_epsilon", 0.01);
-        const consistencyDeadband = numericFddParameter(instance, "temp_consistency_deadband", 0.1);
-        const returnTemp = valueFor(values, "cw_return_temp");
-        const supply = valueFor(values, "cw_supply_temp");
-        const stuck = fddStuckEvidence(seriesByRole, "cw_return_temp", sampleMs, windowMinutes, epsilon);
-        const inconsistent = returnTemp > supply + consistencyDeadband;
-        return {
-          calculable: true,
-          fault: rangeFault(returnTemp, min, max) || Boolean(stuck?.stuck) || inconsistent,
-          derivedValues: { cwReturnTemp: returnTemp, cwSupplyTemp: supply, min, max, epsilon, inconsistent: inconsistent ? 1 : 0, stuck: stuck?.stuck ? 1 : 0, sensorDelta: stuck?.delta ?? 0 }
-        };
-      }, "cw_return_temp");
+    case "chiller_ch_54_cw_return_temp_sensor_fault":
+      return pairedTemperatureSensorRule({
+        ruleLabel: "CH-54 Condenser water return temperature sensor fault",
+        primaryRole: "cw_return_temp",
+        counterpartRole: "cw_supply_temp",
+        minKey: "cw_return_temp_min",
+        maxKey: "cw_return_temp_max",
+        fallbackMax: 45,
+        inconsistent: (returnTemp, supply) => returnTemp > supply
+      });
 
-    case "chiller_ch_48_cw_flow_sensor_fault":
-      return windowed("CH-48 Condenser water flow sensor fault", ["cw_flow_rate"], (sample, sampleMs) => {
-        const values = requiredValues(sample, ["cw_flow_rate"]);
-        if (!values) return missingInputResult(["cw_flow_rate"]);
-        const min = numericFddParameter(instance, "cw_flow_min", 10);
-        const max = numericFddParameter(instance, "cw_flow_max", 10000);
-        const epsilon = numericFddParameter(instance, "flow_slope_epsilon", 0.02);
-        const flow = valueFor(values, "cw_flow_rate");
-        const stuck = fddStuckEvidence(seriesByRole, "cw_flow_rate", sampleMs, windowMinutes, epsilon);
-        return {
-          calculable: true,
-          fault: rangeFault(flow, min, max) || Boolean(stuck?.stuck) || flow <= 0,
-          derivedValues: { flow, min, max, epsilon, stuck: stuck?.stuck ? 1 : 0, sensorDelta: stuck?.delta ?? 0 }
-        };
-      }, "cw_flow_rate");
+    case "chiller_ch_55_cw_flow_sensor_fault":
+      return flowSensorRule({
+        ruleLabel: "CH-55 Condenser water flow sensor fault",
+        flowRole: "cw_flow_rate",
+        pumpRole: "cw_pump_status",
+        minKey: "cw_flow_min",
+        maxKey: "cw_flow_max"
+      });
 
-    case "chiller_ch_49_chw_differential_pressure_sensor_fault":
-      return windowed("CH-49 CHW differential pressure sensor fault", ["chw_flow_rate", "chw_differential_pressure"], (sample, sampleMs) => {
-        const values = requiredValues(sample, ["chw_flow_rate", "chw_differential_pressure"]);
-        if (!values) return missingInputResult(["chw_flow_rate", "chw_differential_pressure"]);
-        const min = numericFddParameter(instance, "chw_dp_min", 0);
-        const max = numericFddParameter(instance, "chw_dp_max", 1000);
-        const epsilon = numericFddParameter(instance, "dp_slope_epsilon", 0.05);
-        const flow = valueFor(values, "chw_flow_rate");
-        const dp = valueFor(values, "chw_differential_pressure");
-        const stuck = fddStuckEvidence(seriesByRole, "chw_differential_pressure", sampleMs, windowMinutes, epsilon);
-        return {
-          calculable: true,
-          fault: flow > 0 && (rangeFault(dp, min, max) || Boolean(stuck?.stuck) || dp <= 0),
-          derivedValues: { flow, dp, min, max, epsilon, stuck: stuck?.stuck ? 1 : 0, sensorDelta: stuck?.delta ?? 0 }
-        };
-      }, "chw_differential_pressure");
+    case "chiller_ch_56_chw_differential_pressure_sensor_fault":
+      return differentialPressureSensorRule({
+        ruleLabel: "CH-56 CHW differential pressure sensor fault",
+        flowRole: "chw_flow_rate",
+        pressureRole: "chw_differential_pressure",
+        minKey: "chw_dp_min",
+        maxKey: "chw_dp_max"
+      });
 
-    case "chiller_ch_50_cw_differential_pressure_sensor_fault":
-      return windowed("CH-50 Condenser water differential pressure sensor fault", ["cw_flow_rate", "cw_differential_pressure"], (sample, sampleMs) => {
-        const values = requiredValues(sample, ["cw_flow_rate", "cw_differential_pressure"]);
-        if (!values) return missingInputResult(["cw_flow_rate", "cw_differential_pressure"]);
-        const min = numericFddParameter(instance, "cw_dp_min", 0);
-        const max = numericFddParameter(instance, "cw_dp_max", 1000);
-        const epsilon = numericFddParameter(instance, "dp_slope_epsilon", 0.05);
-        const flow = valueFor(values, "cw_flow_rate");
-        const dp = valueFor(values, "cw_differential_pressure");
-        const stuck = fddStuckEvidence(seriesByRole, "cw_differential_pressure", sampleMs, windowMinutes, epsilon);
-        return {
-          calculable: true,
-          fault: flow > 0 && (rangeFault(dp, min, max) || Boolean(stuck?.stuck) || dp <= 0),
-          derivedValues: { flow, dp, min, max, epsilon, stuck: stuck?.stuck ? 1 : 0, sensorDelta: stuck?.delta ?? 0 }
-        };
-      }, "cw_differential_pressure");
+    case "chiller_ch_57_cw_differential_pressure_sensor_fault":
+      return differentialPressureSensorRule({
+        ruleLabel: "CH-57 Condenser water differential pressure sensor fault",
+        flowRole: "cw_flow_rate",
+        pressureRole: "cw_differential_pressure",
+        minKey: "cw_dp_min",
+        maxKey: "cw_dp_max"
+      });
 
-    case "chiller_ch_51_heat_balance_sensor_consistency":
-      return windowed("CH-51 Heat balance sensor consistency", ["chw_return_temp", "chw_supply_temp", "chw_flow_rate", "cw_return_temp", "cw_supply_temp", "cw_flow_rate", "chiller_power"], (sample) => {
+    case "chiller_ch_58_heat_balance_sensor_consistency":
+      return windowed("CH-58 Heat balance sensor consistency", ["chw_return_temp", "chw_supply_temp", "chw_flow_rate", "cw_return_temp", "cw_supply_temp", "cw_flow_rate", "chiller_power"], (sample) => {
         const values = requiredValues(sample, ["chw_return_temp", "chw_supply_temp", "chw_flow_rate", "cw_return_temp", "cw_supply_temp", "cw_flow_rate", "chiller_power"]);
         if (!values) return missingInputResult(["chw_return_temp", "chw_supply_temp", "chw_flow_rate", "cw_return_temp", "cw_supply_temp", "cw_flow_rate", "chiller_power"]);
-        const heatBalanceEpsilon = numericFddParameter(instance, "heat_balance_epsilon", 0.1);
-        const qEvaporator = valueFor(values, "chw_flow_rate") * (valueFor(values, "chw_return_temp") - valueFor(values, "chw_supply_temp"));
-        const qCondenser = valueFor(values, "cw_flow_rate") * (valueFor(values, "cw_supply_temp") - valueFor(values, "cw_return_temp"));
+        const heatBalanceEpsilon = numericFddParameter(instance, "heat_balance_epsilon", 0.2);
+        const waterSpecificHeat = 4.18;
+        const waterDensity = 1000;
+        const waterHeatFactor = waterDensity * waterSpecificHeat / 3600;
+        const qEvaporator = waterHeatFactor * valueFor(values, "chw_flow_rate") * (valueFor(values, "chw_return_temp") - valueFor(values, "chw_supply_temp"));
+        const qCondenser = waterHeatFactor * valueFor(values, "cw_flow_rate") * (valueFor(values, "cw_supply_temp") - valueFor(values, "cw_return_temp"));
         const chillerPower = valueFor(values, "chiller_power");
         if (qCondenser === 0) {
-          return { calculable: false, fault: false, reason: "Condenser heat proxy is zero, so normalized heat-balance error cannot be calculated." };
+          return { calculable: false, fault: false, reason: "Qcond is zero, so the CH-58 normalized heat-balance ratio is undefined." };
         }
-        const heatBalanceError = Math.abs(qCondenser - qEvaporator + chillerPower) / Math.abs(qCondenser);
+        const heatBalanceError = Math.abs(qCondenser - qEvaporator - chillerPower) / qCondenser;
         return {
           calculable: true,
           fault: heatBalanceError > heatBalanceEpsilon,
-          derivedValues: { qEvaporator, qCondenser, chillerPower, heatBalanceError, heatBalanceEpsilon }
+          derivedValues: { qEvaporator, qCondenser, chillerPower, heatBalanceError, heatBalanceEpsilon, waterSpecificHeat, waterDensity, waterHeatFactor }
         };
       }, "chiller_power");
 
@@ -1463,7 +1459,7 @@ export function evaluateFddRuleSample(
   }
 
   if (key === "chiller_status_consistency") {
-    const chillerOn = fddInputBoolean(inputs, "chiller_status");
+    const chillerOn = fddEquipmentStatusOn(inputs, "chiller_status", instance.projectId);
     const powerOn = fddInputBoolean(inputs, "power_status");
     if (chillerOn === undefined || powerOn === undefined) {
       return fddInvalidSample("Missing chiller status or power status.");
@@ -1478,7 +1474,7 @@ export function evaluateFddRuleSample(
       windowMinutes,
       preferredAnchorRole: "power_status",
       predicate: (sampleInputs) => {
-        const sampleChillerOn = fddInputBoolean(sampleInputs, "chiller_status");
+        const sampleChillerOn = fddEquipmentStatusOn(sampleInputs, "chiller_status", instance.projectId);
         const samplePowerOn = fddInputBoolean(sampleInputs, "power_status");
         if (sampleChillerOn === undefined || samplePowerOn === undefined) return { calculable: false, fault: false };
         return { calculable: true, fault: sampleChillerOn !== samplePowerOn };

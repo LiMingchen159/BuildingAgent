@@ -36,17 +36,37 @@ function check(status: FddDeployabilityStatus, projectId = "project_element"): F
   };
 }
 
-function algorithm(algorithmKey: string): Pick<FddAlgorithm, "algorithmKey"> {
-  return { algorithmKey };
+function algorithm(algorithmKey: string, version = "v13"): Pick<FddAlgorithm, "algorithmKey" | "version"> {
+  return { algorithmKey, version };
 }
 
 describe("Element reviewed FDD deployability policy", () => {
-  it("encodes the exact 37 deployable / 14 non-deployable CH-01 through CH-51 matrix", () => {
+  it("keeps the exact legacy 37 deployable / 14 non-deployable matrix bound to v13", () => {
     const store = createSeedStore();
     ensureStoreFddLibrary(store);
-    const reviewedAlgorithms = (store.fddAlgorithms ?? []).filter((entry) =>
-      /^chiller_ch_(?:0[1-9]|[1-4][0-9]|5[01])_/u.test(entry.algorithmKey)
-    );
+    const unchangedLegacyKeys = (store.fddAlgorithms ?? [])
+      .filter((entry) => /^chiller_ch_(?:0[1-9]|[12][0-9]|3[0-4])_/u.test(entry.algorithmKey))
+      .map((entry) => entry.algorithmKey);
+    const legacyTailKeys = [
+      "chiller_ch_35_refrigerant_undercharge_or_leak",
+      "chiller_ch_36_refrigerant_overcharge",
+      "chiller_ch_37_exv_underfeeding_or_stuck_closed",
+      "chiller_ch_38_exv_overfeeding_or_stuck_open",
+      "chiller_ch_39_compressor_overload",
+      "chiller_ch_40_low_chw_setpoint",
+      "chiller_ch_41_high_chw_setpoint",
+      "chiller_ch_42_chw_setpoint_reset_failure",
+      "chiller_ch_43_chw_supply_temp_sensor_fault",
+      "chiller_ch_44_chw_return_temp_sensor_fault",
+      "chiller_ch_45_chw_flow_sensor_fault",
+      "chiller_ch_46_cw_supply_temp_sensor_fault",
+      "chiller_ch_47_cw_return_temp_sensor_fault",
+      "chiller_ch_48_cw_flow_sensor_fault",
+      "chiller_ch_49_chw_differential_pressure_sensor_fault",
+      "chiller_ch_50_cw_differential_pressure_sensor_fault",
+      "chiller_ch_51_heat_balance_sensor_consistency"
+    ];
+    const reviewedAlgorithms = [...unchangedLegacyKeys, ...legacyTailKeys].map((algorithmKey) => algorithm(algorithmKey));
     const reviewedResults = reviewedAlgorithms.map((entry) => applyElementReviewedDeployabilityPolicy({
       projectId: "project_element",
       algorithm: entry,
@@ -78,6 +98,18 @@ describe("Element reviewed FDD deployability policy", () => {
       "chiller_ch_49_chw_differential_pressure_sensor_fault",
       "chiller_ch_50_cw_differential_pressure_sensor_fault"
     ]);
+  });
+
+  it("does not inherit the legacy owner review for v1.3.0 rules", () => {
+    const result = applyElementReviewedDeployabilityPolicy({
+      projectId: "project_element",
+      algorithm: algorithm("chiller_ch_35_low_subcooling", "v1.3.0"),
+      check: check("uncertain")
+    });
+
+    expect(result.disposition).toBeUndefined();
+    expect(result.check.status).toBe("uncertain");
+    expect(result.check.checkPolicyVersion).toBe("v5-evidence-backed-missing-unit");
   });
 
   it("blocks reviewed-unused rules and removes deployable fleet coverage", () => {

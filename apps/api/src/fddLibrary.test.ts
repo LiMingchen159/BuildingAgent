@@ -91,9 +91,13 @@ describe("FDD library", () => {
     expect(algorithms.every((algorithm) => !/^WCC-0[45]\b/u.test(algorithm.name))).toBe(true);
     expect(algorithms.every((algorithm) => algorithm.requiredPoints.every((point) => point.quantityKind && point.unitRoleDescription))).toBe(true);
     const chillerDocAlgorithms = algorithms.filter((algorithm) => /^chiller_ch_\d{2}_/u.test(algorithm.algorithmKey));
-    expect(chillerDocAlgorithms).toHaveLength(51);
+    expect(chillerDocAlgorithms).toHaveLength(58);
     expect(chillerDocAlgorithms.every((algorithm) => algorithm.equipmentType === "chiller")).toBe(true);
-    expect(chillerDocAlgorithms.every((algorithm) => algorithm.deployableRuntime)).toBe(true);
+    expect(chillerDocAlgorithms.every((algorithm) =>
+      algorithm.deployableRuntime === (algorithm.definitionStatus === "implementation_ready")
+    )).toBe(true);
+    expect(chillerDocAlgorithms.every((algorithm) => algorithm.version === "v1.3.0")).toBe(true);
+    expect(chillerDocAlgorithms.every((algorithm) => algorithm.sourcePaperId === "pdf:HVAC_FDD_Library_Final_Revision_v1.3.0(1).pdf:98111e5d8229644c73da9dcef122990199c8f5614eb528cf32331a6670a3c0a8")).toBe(true);
     expect(new Set(chillerDocAlgorithms.map((algorithm) => algorithm.categoryKey))).toEqual(new Set([
       "Chiller-Operation",
       "Chiller-ChilledWater",
@@ -102,9 +106,13 @@ describe("FDD library", () => {
       "Chiller-ControlSetpoint",
       "Chiller-Sensor"
     ]));
-    expect(chillerDocAlgorithms.some((algorithm) => algorithm.name === "CH-51 Heat Balance Sensor Consistency Fault")).toBe(true);
-    const compressorOverload = algorithms.find((algorithm) => algorithm.algorithmKey === "chiller_ch_39_compressor_overload");
-    expect(compressorOverload?.requiredPoints.find((point) => point.slot === "compressor_current")?.quantityKind).toBe("current");
+    const heatBalance = algorithms.find((algorithm) => algorithm.name === "CH-58 Heat Balance Sensor Consistency Fault");
+    expect(heatBalance?.formula).toContain("Qcond - Qevap - chiller_power");
+    expect(heatBalance?.parameters.find((parameter) => parameter.key === "heat_balance_epsilon")?.defaultValue).toBe(0.2);
+    const highCompressorCurrent = algorithms.find((algorithm) => algorithm.algorithmKey === "chiller_ch_41_high_compressor_current");
+    expect(highCompressorCurrent?.requiredPoints.find((point) => point.slot === "compressor_current")?.quantityKind).toBe("current");
+    expect(algorithms.some((algorithm) => algorithm.algorithmKey === "chiller_ch_35_insufficient_refrigerant_charge")).toBe(false);
+    expect(algorithms.find((algorithm) => algorithm.algorithmKey === "chiller_ch_52_chw_flow_sensor_fault")?.requiredPoints.map((point) => point.slot)).toContain("chw_pump_status");
     const lowCop = algorithms.find((algorithm) => algorithm.algorithmKey === "chiller_low_cop_detection");
     expect(lowCop?.requiredPoints.filter((point) => point.required).map((point) => point.slot)).toEqual([
       "chiller_status",
@@ -155,37 +163,69 @@ describe("FDD library", () => {
     expect(store.fddTasksByProject.project_alpha?.[0]?.status).toBe("cannot_deploy");
   });
 
-  it("imports and classifies all 111 equipment DOCX rules without claiming runtime support", () => {
+  it("invalidates pre-v1.3 Chiller task snapshots instead of running them with changed rule semantics", () => {
+    const store = createSeedStore();
+    const current = seedFddAlgorithms().find((algorithm) => algorithm.algorithmKey === "chiller_ch_35_low_subcooling")!;
+    const legacySnapshot = {
+      ...current,
+      id: "fddalg_chiller_ch_35_insufficient_refrigerant_charge_v13",
+      algorithmKey: "chiller_ch_35_insufficient_refrigerant_charge",
+      version: "v13"
+    };
+    const task: ProjectFddTask = {
+      id: "fddtask_legacy_chiller_v13",
+      projectId: "project_alpha",
+      source: "global_library",
+      sharingScope: "project_only",
+      algorithmSnapshot: legacySnapshot,
+      status: "ready",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z"
+    };
+    store.fddTasksByProject = { project_alpha: [task] };
+
+    expect(ensureStoreFddLibrary(store)).toBe(true);
+    expect(store.fddTasksByProject.project_alpha?.[0]?.algorithmSnapshot.deployableRuntime).toBe(false);
+    expect(store.fddTasksByProject.project_alpha?.[0]?.status).toBe("cannot_deploy");
+  });
+
+  it("imports and classifies all 131 equipment DOCX rules without claiming runtime support", () => {
     const algorithms = seedFddAlgorithms();
     const imported = algorithms.filter((algorithm) => algorithm.sourcePaperId?.startsWith("docx:"));
 
-    expect(imported).toHaveLength(111);
-    expect(new Set(imported.map((algorithm) => algorithm.id)).size).toBe(111);
-    expect(new Set(imported.map((algorithm) => algorithm.algorithmKey)).size).toBe(111);
+    expect(imported).toHaveLength(131);
+    expect(new Set(imported.map((algorithm) => algorithm.id)).size).toBe(131);
+    expect(new Set(imported.map((algorithm) => algorithm.algorithmKey)).size).toBe(131);
     expect(imported.every((algorithm) => algorithm.scope === "global_builtin")).toBe(true);
     expect(imported.every((algorithm) => algorithm.method === "rule_based")).toBe(true);
     expect(imported.every((algorithm) => algorithm.deployableRuntime === false)).toBe(true);
     expect(imported.every((algorithm) => algorithm.categoryKey && algorithm.categoryLabel)).toBe(true);
     expect(imported.every((algorithm) => algorithm.requiredPoints.length > 0)).toBe(true);
     expect(imported.every((algorithm) => algorithm.requiredPoints.every((point) => point.slot && point.label && point.semantic))).toBe(true);
-    expect(imported.every((algorithm) => algorithm.parameters.some((parameter) => parameter.key === "window_minutes"))).toBe(true);
+    expect(imported.every((algorithm) => algorithm.parameters.some((parameter) => parameter.key === "window_minutes" || parameter.key === "window_samples"))).toBe(true);
+    expect(imported.filter((algorithm) => algorithm.equipmentType === "ahu").every((algorithm) =>
+      algorithm.parameters.some((parameter) => parameter.key === "window_samples" && parameter.unit === "samples")
+    )).toBe(true);
+    expect(imported.filter((algorithm) => algorithm.equipmentType !== "ahu").every((algorithm) =>
+      algorithm.parameters.some((parameter) => parameter.key === "window_minutes")
+    )).toBe(true);
     expect(new Set(imported.map((algorithm) => algorithm.sourcePaperId))).toEqual(new Set([
       "docx:VAV_Box_FDD_Library.docx:9577d893a39e221f7f28f4a887e438d6cd30b890d2d719244b6883c10bedff45",
       "docx:Pump_FDD_Library.docx:25f225a288ab584dfe30742ff4ad01d41bf5faec9a530fad428785b32eb015e0",
       "docx:FCU_FDD_Library.docx:a390869597d82a840695cbae7f0abe8316a1eb615922bb54718c4d2f2e656dd8",
       "docx:Cooling_Tower_FDD_Library.docx:2b4a1b6f9cbcbcbea8c2ae77721f8212ebbec15f1e90b074a4f1e83e8bf5e619",
-      "docx:AHU_FDD_Library.docx:027fe4297404aa91167608de0bcebea6920fe55f99ec8c152bc206356d1a461c"
+      "docx:AHU_FDD_Library(2).docx:215e2d040f97de14c684562af0faf2bf4fefa37c4b750062568b24b9d0879706"
     ]));
 
     expect(Object.fromEntries(["ahu", "fcu", "pump", "cooling_tower", "vav"].map((equipmentType) => [
       equipmentType,
       imported.filter((algorithm) => algorithm.equipmentType === equipmentType).length
-    ]))).toEqual({ ahu: 44, fcu: 20, pump: 18, cooling_tower: 12, vav: 17 });
+    ]))).toEqual({ ahu: 64, fcu: 20, pump: 18, cooling_tower: 12, vav: 17 });
 
     expect(Object.fromEntries(["implementation_ready", "requires_configuration", "requires_review"].map((status) => [
       status,
       imported.filter((algorithm) => algorithm.definitionStatus === status).length
-    ]))).toEqual({ implementation_ready: 43, requires_configuration: 46, requires_review: 22 });
+    ]))).toEqual({ implementation_ready: 46, requires_configuration: 64, requires_review: 21 });
 
     expect(imported.every((algorithm) => algorithm.sourceDefinition?.sha256 && algorithm.version.includes(algorithm.sourceDefinition.sha256.slice(0, 8)))).toBe(true);
     expect(imported.every((algorithm) => algorithm.requiredPoints.every((point) =>
@@ -211,11 +251,11 @@ describe("FDD library", () => {
     expect(uncategorizedPumpRule?.categoryKey).toBe("Pump-Sensor");
     expect(uncategorizedPumpRule?.definitionStatus).toBe("requires_review");
     expect(imported.find((algorithm) => algorithm.name.startsWith("PMP-11 "))?.definitionStatus).toBe("requires_review");
-    expect(imported.find((algorithm) => algorithm.name.startsWith("AHU-06 "))?.definitionIssues?.[0]).toContain("fan enable");
-    expect(imported.find((algorithm) => algorithm.name.startsWith("AHU-41 "))?.definitionIssues?.join(" ")).toContain("humidity symbol");
+    expect(imported.find((algorithm) => algorithm.name.startsWith("AHU-09 "))?.definitionIssues?.[0]).toContain("fan enable");
+    expect(imported.find((algorithm) => algorithm.name.startsWith("AHU-25 "))?.definitionIssues?.join(" ")).toContain("English conclusion");
     expect(imported.find((algorithm) => algorithm.name.startsWith("VAV-06 "))?.formula).toContain("|DAM_{cmd}-DAM_{fb}|");
     expect(imported.find((algorithm) => algorithm.name.startsWith("PMP-18 "))?.formula).toContain("(P_{out}-P_{in})/(DP)");
-    expect(imported.find((algorithm) => algorithm.name.startsWith("AHU-32 "))?.formula).toContain("(T_{ma}-T_{ra})/(T_{oa}-T_{ra})");
+    expect(imported.find((algorithm) => algorithm.name.startsWith("AHU-41 "))?.formula).toContain("(T_{ma}-T_{ra})/(T_{oa}-T_{ra})");
     expect(imported.find((algorithm) => algorithm.name.startsWith("PMP-06 "))?.definitionParameters?.map((parameter) => parameter.symbol)).toContain("σ_DP");
     expect(imported.find((algorithm) => algorithm.name.startsWith("PMP-18 "))?.definitionParameters?.map((parameter) => parameter.symbol)).toContain("σ_dp");
     expect(imported.find((algorithm) => algorithm.name.startsWith("FCU-12 "))).toMatchObject({
@@ -307,7 +347,7 @@ describe("FDD library", () => {
   });
 
   it("blocks an otherwise exact mapping when two required roles reuse one object reference", () => {
-    const algorithm = seedFddAlgorithms().find((entry) => entry.algorithmKey === "chiller_ch_43_chw_supply_temp_sensor_fault");
+    const algorithm = seedFddAlgorithms().find((entry) => entry.algorithmKey === "chiller_ch_50_chw_supply_temp_sensor_fault");
     expect(algorithm).toBeTruthy();
     if (!algorithm) return;
     const candidates = algorithm.requiredPoints.filter((point) => point.required).map((point): FddPointCandidate => ({

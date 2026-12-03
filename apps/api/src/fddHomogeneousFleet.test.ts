@@ -305,7 +305,7 @@ async function prepareWkgoFixture(options: Parameters<typeof wkgoCollectorFetch>
 }
 
 describe("WKGO evidence-backed missing-unit deployability", () => {
-  it("makes the nine missing-unit algorithms Ready while preserving the CH04/40/41 blockers", async () => {
+  it("keeps compatible missing-unit evidence usable across the v1.3.0 Chiller rules", async () => {
     const dataDir = mkdtempSync(path.join(tmpdir(), "ba-wkgo-missing-unit-fdd-"));
     const names = writeWkgoFleetFixture(dataDir);
     const store = createSeedStore();
@@ -350,9 +350,7 @@ describe("WKGO evidence-backed missing-unit deployability", () => {
         "chiller_ch_15_high_chw_delta_t",
         "chiller_ch_24_insufficient_cw_flow",
         "chiller_ch_25_excessive_cw_flow",
-        "chiller_ch_45_chw_flow_sensor_fault",
-        "chiller_ch_48_cw_flow_sensor_fault",
-        "chiller_ch_51_heat_balance_sensor_consistency"
+        "chiller_ch_58_heat_balance_sensor_consistency"
       ];
       for (const algorithmKey of missingUnitReady) {
         const algorithm = store.fddAlgorithms?.find((entry) => entry.algorithmKey === algorithmKey);
@@ -388,20 +386,14 @@ describe("WKGO evidence-backed missing-unit deployability", () => {
       expect(ch04).toBeTruthy();
       if (ch04) {
         const tested = await app.inject({ method: "POST", url: `/api/projects/${WKGO_PROJECT_ID}/fdd-library/${ch04.id}/test`, headers });
-        expect(tested.json().check.status).toBe("cannot_deploy");
-        expect(tested.json().check.warnings).toBeUndefined();
-        expect(tested.json().check.deployableEntities).toEqual(expect.arrayContaining([
-          expect.objectContaining({
-            entityKey: "WKGO_CHILLER_02",
-            status: "cannot_deploy",
-            historyIssues: expect.arrayContaining([expect.stringContaining("history coverage is unverified")])
-          })
-        ]));
+        expect(tested.json().check.status).toBe("can_deploy");
+        expect(tested.json().check.deployableEntities).toHaveLength(6);
+        expect(tested.json().check.deployableEntities.every((entity: { status: string }) => entity.status === "can_deploy")).toBe(true);
       }
 
       for (const algorithmKey of [
-        "chiller_ch_40_low_chw_setpoint",
-        "chiller_ch_41_high_chw_setpoint"
+        "chiller_ch_47_low_chw_setpoint",
+        "chiller_ch_48_high_chw_setpoint"
       ]) {
         const algorithm = store.fddAlgorithms?.find((entry) => entry.algorithmKey === algorithmKey);
         expect(algorithm, algorithmKey).toBeTruthy();
@@ -414,8 +406,8 @@ describe("WKGO evidence-backed missing-unit deployability", () => {
       }
 
       for (const algorithmKey of [
-        "chiller_ch_43_chw_supply_temp_sensor_fault",
-        "chiller_ch_44_chw_return_temp_sensor_fault"
+        "chiller_ch_50_chw_supply_temp_sensor_fault",
+        "chiller_ch_51_chw_return_temp_sensor_fault"
       ]) {
         const algorithm = store.fddAlgorithms?.find((entry) => entry.algorithmKey === algorithmKey);
         expect(algorithm, algorithmKey).toBeTruthy();
@@ -423,6 +415,20 @@ describe("WKGO evidence-backed missing-unit deployability", () => {
         const tested = await app.inject({ method: "POST", url: `/api/projects/${WKGO_PROJECT_ID}/fdd-library/${algorithm.id}/test`, headers });
         expect(tested.json().check, algorithmKey).toMatchObject({ status: "can_deploy", expectedEntityCount: 6 });
         expect(tested.json().check.warnings, algorithmKey).toBeUndefined();
+      }
+
+      for (const algorithmKey of [
+        "chiller_ch_52_chw_flow_sensor_fault",
+        "chiller_ch_55_cw_flow_sensor_fault"
+      ]) {
+        const algorithm = store.fddAlgorithms?.find((entry) => entry.algorithmKey === algorithmKey);
+        expect(algorithm, algorithmKey).toBeTruthy();
+        if (!algorithm) continue;
+        const tested = await app.inject({ method: "POST", url: `/api/projects/${WKGO_PROJECT_ID}/fdd-library/${algorithm.id}/test`, headers });
+        expect(tested.json().check.status, algorithmKey).toBe("cannot_deploy");
+        expect(tested.json().check.deployableEntities, algorithmKey).toEqual(expect.arrayContaining([
+          expect.objectContaining({ status: "cannot_deploy", missingPoints: expect.arrayContaining([expect.stringContaining("pump status")]) })
+        ]));
       }
     } finally {
       await app.close();
@@ -591,18 +597,15 @@ describe("Element homogeneous chiller FDD deployment", () => {
     const check = tested.json().check;
     expect(check).toMatchObject({
       status: "can_deploy",
-      checkPolicyVersion: "v6-element-reviewed-deployability",
+      checkPolicyVersion: "v5-evidence-backed-missing-unit",
       mappingStrategy: "homogeneous_template",
       expectedEntityCount: 8,
-      requiredRuntimeSlots: ["chiller_command", "chiller_status", "chiller_alarm", "chiller_running_power"],
+      requiredRuntimeSlots: ["chiller_command", "chiller_status", "chiller_alarm"],
       equipmentAvailability: { entityCount: 8 }
     });
     expect(check.deployableEntities).toHaveLength(8);
     expect(check.ambiguousInputs).toEqual([]);
-    expect((check.rejectedCandidates as Array<{ pointName: string }>).map((candidate) => candidate.pointName)).toEqual(expect.arrayContaining([
-      "WCC_1_TLKWH",
-      "WCC_1_KVA"
-    ]));
+    expect(check.rejectedCandidates).toEqual([]);
     for (const entity of check.deployableEntities as Array<{ entityKey: string; status: string; ambiguousInputs: unknown[]; selectedMappings: Array<{ slot: string; pointName: string; unit?: string }> }>) {
       const number = Number(entity.entityKey.match(/(\d+)$/u)?.[1]);
       const mappings = Object.fromEntries(entity.selectedMappings.map((mapping) => [mapping.slot, mapping]));
@@ -611,8 +614,8 @@ describe("Element homogeneous chiller FDD deployment", () => {
       expect(mappings.chiller_command?.pointName).toBe(`WCC_${number}_Chiller_Start_Stop`);
       expect(mappings.chiller_status?.pointName).toBe(`WCC_${number}_Run_Status`);
       expect(mappings.chiller_alarm?.pointName).toBe(`WCC_${number}_COMPSALM`);
-      expect(mappings.chiller_running_power).toMatchObject({ pointName: `WCC_${number}_TLKW`, unit: "kW" });
-      expect(new Set(entity.selectedMappings.slice(0, 4).map((mapping) => mapping.pointName)).size).toBe(4);
+      expect(mappings).not.toHaveProperty("chiller_running_power");
+      expect(new Set(entity.selectedMappings.slice(0, 3).map((mapping) => mapping.pointName)).size).toBe(3);
     }
     const catalogQueries = fetchMock.mock.calls
       .map(([input]) => new URL(String(input)))
@@ -647,17 +650,15 @@ describe("Element homogeneous chiller FDD deployment", () => {
       expect(metric.dependencies).toEqual(expect.arrayContaining([
         expect.objectContaining({ role: "chiller_command", pointName: `WCC_${number}_Chiller_Start_Stop` }),
         expect.objectContaining({ role: "chiller_status", pointName: `WCC_${number}_Run_Status` }),
-        expect.objectContaining({ role: "chiller_alarm", pointName: `WCC_${number}_COMPSALM` }),
-        expect.objectContaining({ role: "chiller_running_power", pointName: `WCC_${number}_TLKW`, unit: "kW" })
+        expect.objectContaining({ role: "chiller_alarm", pointName: `WCC_${number}_COMPSALM` })
       ]));
-      expect(metric.dependencies).toHaveLength(4);
+      expect(metric.dependencies).toHaveLength(3);
     }
     const wcc8 = metrics.find((metric) => metric.entityId === "WCC_8");
     expect(wcc8?.dependencies).toEqual(expect.arrayContaining([
       expect.objectContaining({ role: "chiller_command", pointName: "WCC_8_Chiller_Start_Stop" }),
       expect.objectContaining({ role: "chiller_status", pointName: "WCC_8_Run_Status" }),
-      expect.objectContaining({ role: "chiller_alarm", pointName: "WCC_8_COMPSALM" }),
-      expect.objectContaining({ role: "chiller_running_power", pointName: "WCC_8_TLKW", unit: "kW" })
+      expect.objectContaining({ role: "chiller_alarm", pointName: "WCC_8_COMPSALM" })
     ]));
     expect(wcc8?.dependencies.map((dependency) => dependency.pointName)).not.toContain("WCC-L1-08-PWR");
     await app.close();
@@ -691,7 +692,7 @@ describe("Element homogeneous chiller FDD deployment", () => {
       const check = tested.json().check;
       expect(check).toMatchObject({
         status: "can_deploy",
-        checkPolicyVersion: "v6-element-reviewed-deployability",
+        checkPolicyVersion: "v5-evidence-backed-missing-unit",
         mappingStrategy: "homogeneous_template",
         expectedEntityCount: 8
       });
@@ -707,7 +708,7 @@ describe("Element homogeneous chiller FDD deployment", () => {
         expect(entity.status).toBe("can_deploy");
         expect(mappings).toMatchObject({
           chiller_status: `WCC_${number}_Run_Status`,
-          chw_valve_command: `WCC-L1-${padded}-CHWVLVS`,
+          chw_valve_status: `WCC-L1-${padded}-CHWVLVS`,
           chw_flow_rate: `WCC-L1-${padded}-CHWFWR`
         });
       }
@@ -724,7 +725,7 @@ describe("Element homogeneous chiller FDD deployment", () => {
     }
   });
 
-  it("blocks CH-05 as reviewed unused even when its raw point evidence is otherwise deployable", async () => {
+  it("keeps CH-05 blocked until its source-defined site parameter is configured", async () => {
     const dataDir = mkdtempSync(path.join(tmpdir(), "ba-element-ch05-fdd-"));
     const names = writeElementFleetFixture(dataDir);
     const store = elementStoreWithRunningPowerGrounding();
@@ -751,10 +752,11 @@ describe("Element homogeneous chiller FDD deployment", () => {
       expect(tested.statusCode, tested.body).toBe(200);
       expect(tested.json().check).toMatchObject({
         status: "cannot_deploy",
-        checkPolicyVersion: "v6-element-reviewed-deployability",
+        checkPolicyVersion: "v5-evidence-backed-missing-unit",
         deployableEntities: Array.from({ length: 8 }, () => ({ status: "cannot_deploy" }))
       });
-      expect(tested.json().check.agentWorkflow.steps).toContain(
+      expect(algorithm).toMatchObject({ definitionStatus: "requires_configuration", deployableRuntime: false });
+      expect(tested.json().check.agentWorkflow.steps).not.toContain(
         "Applied the owner-reviewed Element actual-deployment matrix and blocked this unused algorithm."
       );
 
@@ -1063,8 +1065,8 @@ describe("Element homogeneous chiller FDD deployment", () => {
       expect(byTs.get(rawTimes[2]!)?.valueNum).toBe(1);
       expect(byTs.get(rawTimes[3]!)?.status).toBe("fault");
       expect(byTs.get(rawTimes[3]!)?.metadata?.derivedValues).toMatchObject({ edgeEventPending: 0, edgeEventLatched: 1 });
-      const initialRequests = materializerRequests.slice(0, 8 * 4);
-      expect(initialRequests).toHaveLength(32);
+      const initialRequests = materializerRequests.slice(0, 8 * 3);
+      expect(initialRequests).toHaveLength(24);
       expect(new Set(initialRequests.map((request) => request.from))).toEqual(new Set([
         new Date(initialNow - 30 * 24 * 60 * 60_000).toISOString()
       ]));
@@ -1077,8 +1079,8 @@ describe("Element homogeneous chiller FDD deployment", () => {
       for (let flush = 0; flush < 20; flush += 1) await Promise.resolve();
       const incrementalTo = new Date(initialNow + 15 * 60_000 + 5_000).toISOString();
       const incrementalRequests = materializerRequests.filter((request) => request.to === incrementalTo);
-      expect(incrementalRequests).toHaveLength(64);
-      expect(incrementalRequests.filter((request) => request.from === new Date(Date.parse(rawTimes[3]!) - 35 * 60_000).toISOString())).toHaveLength(32);
+      expect(incrementalRequests).toHaveLength(48);
+      expect(incrementalRequests.filter((request) => request.from === new Date(Date.parse(rawTimes[3]!) - 35 * 60_000).toISOString())).toHaveLength(24);
       expect(new Set(incrementalRequests.map((request) => request.to))).toEqual(new Set([
         incrementalTo
       ]));
@@ -1157,7 +1159,7 @@ describe("Element homogeneous chiller FDD deployment", () => {
     const recoveryTs = new Date(rawStartMs + 290 * 60_000).toISOString();
     const resetTs = new Date(rawStartMs + 305 * 60_000).toISOString();
     const anchorTimes = [...baseTimes, ...invalidTimes, recoveryTs, resetTs];
-    const powerTimes = [...baseTimes, recoveryTs, resetTs];
+    const sparseAlarmTimes = [...baseTimes, recoveryTs, resetTs];
     const fetchMock = vi.fn(async (input: string | URL | Request) => {
       const url = new URL(String(input));
       if (url.pathname === "/api/v1/readings" && Number(url.searchParams.get("limit")) >= 240) {
@@ -1165,7 +1167,7 @@ describe("Element homogeneous chiller FDD deployment", () => {
         const fromMs = Date.parse(url.searchParams.get("from") ?? "");
         const toMs = Date.parse(url.searchParams.get("to") ?? "");
         const limit = Number(url.searchParams.get("limit"));
-        const times = name.endsWith("_TLKW") ? powerTimes : anchorTimes;
+        const times = name.includes("COMPSALM") ? sparseAlarmTimes : anchorTimes;
         const eligible = times
           .map((ts) => ({
             ts,

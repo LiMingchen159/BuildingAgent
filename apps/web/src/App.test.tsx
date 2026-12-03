@@ -401,14 +401,16 @@ describe("equipment-first FDD check guard", () => {
     expect(isCurrentEquipmentFirstFddCheck(currentCheck(), algorithm, "project_alpha", undefined, available, nowMs)).toBe(false);
   });
 
-  it("requires v6 only for Element CH-01 through CH-51 checks", () => {
+  it("requires v6 only for legacy v13 Element CH-01 through CH-51 checks", () => {
+    const reviewedAlgorithm = { ...algorithm, version: "v13" };
     const elementCheck = currentCheck({
+      algorithmVersion: reviewedAlgorithm.version,
       projectId: "project_element",
       checkPolicyVersion: "v6-element-reviewed-deployability"
     });
     expect(isCurrentEquipmentFirstFddCheck(
       elementCheck,
-      algorithm,
+      reviewedAlgorithm,
       "project_element",
       "inventory-current",
       available,
@@ -416,12 +418,21 @@ describe("equipment-first FDD check guard", () => {
     )).toBe(true);
     expect(isCurrentEquipmentFirstFddCheck(
       { ...elementCheck, checkPolicyVersion: "v5-evidence-backed-missing-unit" },
-      algorithm,
+      reviewedAlgorithm,
       "project_element",
       "inventory-current",
       available,
       nowMs
     )).toBe(false);
+
+    expect(isCurrentEquipmentFirstFddCheck(
+      currentCheck({ projectId: "project_element" }),
+      algorithm,
+      "project_element",
+      "inventory-current",
+      available,
+      nowMs
+    )).toBe(true);
 
     const legacyElementAlgorithm = {
       ...algorithm,
@@ -2092,14 +2103,15 @@ describe("BuildingGPT Web flow", () => {
         return fddAlgorithm(`chiller_ch_${ruleNumber}_wkgo_ready_rule`, `CH-${ruleNumber} WKGO Ready Rule`);
       })
     ];
-    const ch51 = {
-      ...fddAlgorithm("chiller_ch_51_heat_balance_sensor_consistency", "CH-51 Heat Balance Sensor Consistency Fault"),
+    const ch58 = {
+      ...fddAlgorithm("chiller_ch_58_heat_balance_sensor_consistency", "CH-58 Heat Balance Sensor Consistency Fault"),
       categoryKey: "sensor",
       categoryLabel: "Sensor"
     };
     const oldChiller = fddAlgorithm("chiller_low_cop_detection", "Chiller Low COP Detection");
     const oldAhu = fddAlgorithm("ahu_supply_air_flow_sensor_fault", "AHU Supply Air Flow Sensor Fault", "ahu");
-    const ahu01 = fddAlgorithm("ahu_fdd_01", "AHU-01 AHU Start Failure", "ahu", "docx:AHU_FDD_Library.docx:sha", false);
+    const ahu01 = fddAlgorithm("ahu_fdd_01", "AHU-01 AHU Start Failure", "ahu", "docx:AHU_FDD_Library(2).docx:sha", false);
+    const ahu64 = fddAlgorithm("ahu_fdd_64", "AHU-64 Return Air Humidity Sensor Fault", "ahu", "docx:AHU_FDD_Library(2).docx:sha", false);
     const vav01 = fddAlgorithm("vav_fdd_01", "VAV-01 High Zone Temperature", "vav", "docx:VAV_Box_FDD_Library.docx:sha", false);
     const fcu01 = fddAlgorithm("fcu_fdd_01", "FCU-01 FCU Fails to Run on Command", "fcu", "docx:FCU_FDD_Library.docx:sha", false);
     const pump01 = fddAlgorithm("pump_fdd_01", "PMP-01 Pump Fails to Run on Command", "pump", "docx:Pump_FDD_Library.docx:sha", false);
@@ -2201,7 +2213,7 @@ describe("BuildingGPT Web flow", () => {
       if (url === `/api/projects/${project.id}/fdd-library`) {
         return jsonResponse({
           projectId: project.id,
-          algorithms: [oldAhu, oldChiller, ct01, pump01, fcu01, vav01, ahu01, ch51, ...wkgoReadyAlgorithms],
+          algorithms: [oldAhu, oldChiller, ct01, pump01, fcu01, vav01, ahu01, ahu64, ch58, ...wkgoReadyAlgorithms],
           equipmentAvailability: [
             { equipmentType: "chiller", status: "available", entityCount: 6, entityKeys: chillerEntityKeys },
             { equipmentType: "ahu", status: "not_available", entityCount: 0, reason: "No AHU entities were found in the project model." },
@@ -2220,7 +2232,7 @@ describe("BuildingGPT Web flow", () => {
               pointName: "CH1_Run_Status"
             }]),
             ...wkgoReadyAlgorithms.slice(1).map((algorithm) => projectCheck(algorithm, "can_deploy")),
-            projectCheck(ch51, "cannot_deploy", [{
+            projectCheck(ch58, "cannot_deploy", [{
               code: "missing_engineering_unit",
               message: "CH6 has a metadata warning, but its required point is still missing.",
               entityKey: "CH6",
@@ -2254,7 +2266,7 @@ describe("BuildingGPT Web flow", () => {
     ]);
     expect(within(algorithmTable).queryByRole("columnheader", { name: "Definition" })).not.toBeInTheDocument();
     expect(within(within(algorithmTable).getAllByRole("row")[1]!).getAllByRole("cell")).toHaveLength(columnHeaders.length);
-    expect(screen.queryByRole("button", { name: /CH-51 Heat Balance Sensor Consistency Fault/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /CH-58 Heat Balance Sensor Consistency Fault/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /AHU-01 AHU Start Failure/i })).not.toBeInTheDocument();
     const equipmentTabList = screen.getByRole("tablist", { name: "FDD equipment" });
     const equipmentTabs = within(equipmentTabList).getAllByRole("tab");
@@ -2278,9 +2290,9 @@ describe("BuildingGPT Web flow", () => {
     expect(categoryTabs).toHaveLength(2);
     expect(within(categoryTabList).getByRole("tab", { name: /Operation/i })).toHaveAttribute("aria-selected", "true");
     await user.click(within(categoryTabList).getByRole("tab", { name: /Sensor/i }));
-    expect(screen.getAllByRole("button", { name: /CH-51 Heat Balance Sensor Consistency Fault/i }).length).toBeGreaterThan(0);
+    expect(screen.getAllByRole("button", { name: /CH-58 Heat Balance Sensor Consistency Fault/i }).length).toBeGreaterThan(0);
     expect(screen.getByText("5/6 deployable")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Deploy CH-51 Heat Balance Sensor Consistency Fault/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Deploy CH-58 Heat Balance Sensor Consistency Fault/i })).toBeDisabled();
     expect(screen.queryByRole("button", { name: /CH-01 Commanded Chiller Fails to Start/i })).not.toBeInTheDocument();
     const sensorTab = within(categoryTabList).getByRole("tab", { name: /Sensor/i });
     sensorTab.focus();
@@ -2311,6 +2323,7 @@ describe("BuildingGPT Web flow", () => {
     expect(screen.getAllByRole("button", { name: /CT-01 Cooling Tower Fails to Run on Command/i }).length).toBeGreaterThan(0);
     await user.click(screen.getByRole("tab", { name: /AHU/i }));
     expect(screen.getAllByRole("button", { name: /AHU-01 AHU Start Failure/i }).length).toBeGreaterThan(0);
+    expect(screen.getAllByRole("button", { name: /AHU-64 Return Air Humidity Sensor Fault/i }).length).toBeGreaterThan(0);
     await user.click(screen.getByRole("tab", { name: /FCU/i }));
     expect(screen.getAllByRole("button", { name: /FCU-01 FCU Fails to Run on Command/i }).length).toBeGreaterThan(0);
     await user.click(screen.getByRole("tab", { name: /VAV/i }));
