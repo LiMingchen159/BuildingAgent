@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildServer } from "./server.js";
+import { createSeedStore } from "./seed.js";
 
 const token = "seed-token-ada";
 
@@ -53,6 +54,60 @@ describe("auth, session, and project contract", () => {
 
     const session = await app.inject({ method: "GET", url: "/api/session", headers: bearer() });
     expect(session.json().session.projectId).toBe("project_alpha");
+  });
+
+  it("rotates an expired login token and bootstraps the preserved session", async () => {
+    const store = createSeedStore();
+    const expiredToken = "ba_expired_buildinggpt";
+    delete store.tokens["seed-token-buildinggpt"];
+    delete store.sessionsByToken["seed-token-buildinggpt"];
+    store.tokens[expiredToken] = "user_buildinggpt";
+    store.tokenMeta = {
+      [expiredToken]: { issuedAt: 10, expiresAt: 20 }
+    };
+    store.sessionsByToken[expiredToken] = {
+      userId: "user_buildinggpt",
+      selectedProjectId: "project_element"
+    };
+    const app = buildServer({
+      store,
+      env: { BUILDING_AGENT_TOKEN_TTL_DAYS: "90" }
+    });
+
+    const login = await app.inject({
+      method: "POST",
+      url: "/api/login",
+      payload: { email: "buildinggpt@test.com", password: "buildinggpt123" }
+    });
+
+    expect(login.statusCode).toBe(200);
+    const loginBody = login.json();
+    expect(loginBody.token).toMatch(/^ba_[a-f0-9]{48}$/);
+    expect(loginBody.token).not.toBe(expiredToken);
+    expect(loginBody.expiresAt).toEqual(expect.any(String));
+    expect(store.tokens[expiredToken]).toBeUndefined();
+    expect(store.tokenMeta?.[expiredToken]).toBeUndefined();
+    expect(store.sessionsByToken[expiredToken]).toBeUndefined();
+    expect(store.sessionsByToken[loginBody.token]).toEqual({
+      userId: "user_buildinggpt",
+      selectedProjectId: "project_element"
+    });
+
+    const session = await app.inject({
+      method: "GET",
+      url: "/api/session",
+      headers: bearer(loginBody.token)
+    });
+    expect(session.statusCode).toBe(200);
+    expect(session.json().session.projectId).toBe("project_element");
+
+    const staleSession = await app.inject({
+      method: "GET",
+      url: "/api/session",
+      headers: bearer(expiredToken)
+    });
+    expect(staleSession.statusCode).toBe(401);
+    expect(staleSession.json().error).toMatchObject({ code: "auth_invalid" });
   });
 
   it("rejects empty credentials with a canonical error", async () => {
